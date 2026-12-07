@@ -48,7 +48,11 @@ pending work. Include local ticket state when it should advance with the
 cursor. After cancellation during a checkpoint write, consult checkpoint
 status before repeating work. Status reads the local file state without a
 broker call. Use `committed_cursor` and `committed_owner` for recovery and
-treat cached or unchecked owner data as historical. Commit verifies the
+treat cached or unchecked owner data as historical. With
+`durability: uncertain`, retry the original receipt to finish the local
+sync before managed polling resumes. With `durability: observed` after
+restart, reconcile the file with external work before repeating actions.
+Commit normally verifies the
 owner session. If the file budget is exceeded, reduce the proposed state
 before retrying the same still-valid receipt.
 

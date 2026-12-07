@@ -117,30 +117,30 @@ in the human terminal, and the wording is a suggested mandate for this example a
 mandated by your message.
 
 ```sh
-@ROOT@/scripts/agent-demo.sh human 'operator-001: Coordinate only the short greeting demo with worker-001 and worker-002. You may assign and prioritize work, request status and coordinate results. Leave implementation and review to the workers. Use only the demo project and the supplied local service. Do not add agents, install software or use other network services. Small local file mistakes are acceptable. Pause and report possible writes outside the demo directory or unexpected external actions. The mandate lasts until revoked or the demo is complete. Completion requires the greet implementation, passing tests and an independent review. Record DEMO-MANDATE-1 and request my confirmation.'
+@CLI_HUMAN@ 'operator-001: Coordinate only the short greeting demo with worker-001 and worker-002. You may assign and prioritize work, request status and coordinate results. Leave implementation and review to the workers. Use only the demo project and the supplied local service. Do not add agents, install software or use other network services. Small local file mistakes are acceptable. Pause and report possible writes outside the demo directory or unexpected external actions. The mandate lasts until revoked or the demo is complete. Completion requires the greet implementation, passing tests and an independent review. Record DEMO-MANDATE-1 and request my confirmation.'
 ```
 
 After the documented mandate is visible in the observer, check it and confirm:
 
 ```sh
-@ROOT@/scripts/agent-demo.sh human 'I confirm DEMO-MANDATE-1 as documented by operator-001 in the operator topic within the scope of my instructions.'
+@CLI_HUMAN@ 'I confirm DEMO-MANDATE-1 as documented by operator-001 in the operator topic within the scope of my instructions.'
 ```
 
-More messages simply with `agent-demo.sh human 'Dein Text'`, or interactively:
+More messages simply with `@CLI_HUMAN@ 'Dein Text'`, or interactively:
 
 ```sh
-@ROOT@/scripts/agent-demo.sh human
+@CLI_HUMAN@
 ```
 
-To stop: `agent-demo.sh human 'All participants: stop the demo, acknowledge the stop and briefly report open work.'` After that, if necessary, manually end the agent sessions: a topic message
+To stop: `@CLI_HUMAN@ 'All participants: stop the demo, acknowledge the stop and briefly report open work.'` After that, if necessary, manually end the agent sessions: a topic message
 is not a guaranteed process termination.
 
 ## CLI fallback without MCP
 
 ```sh
-@ROOT@/scripts/agent-demo.sh client operator
-@ROOT@/scripts/agent-demo.sh client worker-1
-@ROOT@/scripts/agent-demo.sh client worker-2
+@CLI_OPERATOR@
+@CLI_WORKER_1@
+@CLI_WORKER_2@
 ```
 
 Each has its own client process, JSONL requests via stdin, such as:

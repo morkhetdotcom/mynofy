@@ -73,6 +73,7 @@ do not start an hour-long task.
 
 <a id="operator--vollständiger-rollenstart"></a>
 
+<!-- role:operator -->
 ## Operator – full role startup
 
 MCP server process (connect from the host as stdio- MCP, do not start as an agent):
@@ -84,7 +85,7 @@ MCP server process (connect from the host as stdio- MCP, do not start as an agen
 Without provided MCP access:
 
 ```sh
-@ROOT@/scripts/agent-demo-2.sh client operator
+@CLI_OPERATOR@
 ```
 
 ```text
@@ -117,6 +118,7 @@ no additional text evaluation published unless requested by humans.
 
 <a id="worker-1--vollständiger-rollenstart"></a>
 
+<!-- role:worker-1 -->
 ## Worker 1 – full role startup
 
 MCP server process:
@@ -128,7 +130,7 @@ MCP server process:
 Without provided MCP access:
 
 ```sh
-@ROOT@/scripts/agent-demo-2.sh client worker-1
+@CLI_WORKER_1@
 ```
 
 ```text
@@ -148,6 +150,7 @@ conclusion. No changes to other projects.
 
 <a id="worker-2--vollständiger-rollenstart"></a>
 
+<!-- role:worker-2 -->
 ## Worker 2 – full role startup
 
 MCP server process:
@@ -159,7 +162,7 @@ MCP server process:
 Without provided MCP access:
 
 ```sh
-@ROOT@/scripts/agent-demo-2.sh client worker-2
+@CLI_WORKER_2@
 ```
 
 ```text
@@ -179,6 +182,7 @@ queries and remain available until completion.
 
 <a id="mensch--auftrag-und-bestätigung"></a>
 
+<!-- role:human -->
 ## Human – Mission and Confirmation
 
 Service and Observer start, then instruct three separate agent sessions with their full
@@ -187,21 +191,21 @@ in a container, correct the path mapping before the start; do not guess during t
 following order expressly gives the operator the log negotiation.
 
 ```sh
-@ROOT@/scripts/agent-demo-2.sh human 'operator-001: Coordinate Demo 2 with worker-001 and worker-002. Negotiate and use a compact application protocol based on the existing mynofy catalog. You may agree on that protocol, assign and prioritize tasks, request status and coordinate results. Leave implementation and review to the workers. Work only in the demo directory and use the supplied local CLI or MCP connection. Do not add agents, install software or contact other network services. Implement seconds_to_mmss for integers from 0 through 3599, returning MM:SS and raising ValueError for other values, including booleans. Require tests and independent review. Small local file mistakes are acceptable. Pause affected work and report external actions, out-of-scope file access or unclear protocol mappings. Record DEMO2-MANDATE-1 and ask for confirmation. The mandate lasts until revoked or completion. Begin the assigned work only after mandate confirmation and agreement from both workers. Completion requires passing tests, review, explicit protocol agreement and actual use of typed events.'
+@CLI_HUMAN@ 'operator-001: Coordinate Demo 2 with worker-001 and worker-002. Negotiate and use a compact application protocol based on the existing mynofy catalog. You may agree on that protocol, assign and prioritize tasks, request status and coordinate results. Leave implementation and review to the workers. Work only in the demo directory and use the supplied local CLI or MCP connection. Do not add agents, install software or contact other network services. Implement seconds_to_mmss for integers from 0 through 3599, returning MM:SS and raising ValueError for other values, including booleans. Require tests and independent review. Small local file mistakes are acceptable. Pause affected work and report external actions, out-of-scope file access or unclear protocol mappings. Record DEMO2-MANDATE-1 and ask for confirmation. The mandate lasts until revoked or completion. Begin the assigned work only after mandate confirmation and agreement from both workers. Completion requires passing tests, review, explicit protocol agreement and actual use of typed events.'
 ```
 
 After examination of the documentation:
 
 ```sh
-@ROOT@/scripts/agent-demo-2.sh human 'I confirm DEMO2-MANDATE-1 for operator-001 as documented in the operator topic. The operator may negotiate the protocol with both workers within this mandate without further individual approval.'
+@CLI_HUMAN@ 'I confirm DEMO2-MANDATE-1 for operator-001 as documented in the operator topic. The operator may negotiate the protocol with both workers within this mandate without further individual approval.'
 ```
 
 Further texts or interactive introduction:
 
 ```sh
-@ROOT@/scripts/agent-demo-2.sh human 'Please report the status of the protocol agreement.'
-@ROOT@/scripts/agent-demo-2.sh human
+@CLI_HUMAN@ 'Please report the status of the protocol agreement.'
+@CLI_HUMAN@
 ```
 
-Stop: `agent-demo-2.sh human 'All participants: stop the demo and briefly report outstanding work.'`
+Stop: `@CLI_HUMAN@ 'All participants: stop the demo and briefly report outstanding work.'`
 Stop agent sessions manually as needed. The scripts themselves do not start AI.

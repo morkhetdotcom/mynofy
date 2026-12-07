@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import selectors
+import shlex
 import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('demo', Path(__file__).with_name('demo.py'))
 demo = importlib.util.module_from_spec(SPEC)
@@ -18,12 +20,43 @@ SPEC.loader.exec_module(demo)
 
 
 class DemoTest(unittest.TestCase):
-    def test_roundtrip_permissions_and_restart(self):
+    @unittest.skipUnless(demo.VARIANT == '2', 'role markers are specific to variant 2')
+    def test_invalid_template_creates_no_state(self):
         with tempfile.TemporaryDirectory(prefix='mynofy-demo-') as temp:
+            root = Path(temp)
+            source = demo.ROOT / 'examples' / demo.DEMO_NAME / 'agent-commands.md'
+            target = root / 'examples' / demo.DEMO_NAME / source.name
+            target.parent.mkdir(parents=True)
+            target.write_text(source.read_text().replace('<!-- role:operator -->', ''))
+            with patch.object(demo, 'ROOT', root), patch.object(demo, 'STATE', root / 'state'):
+                with self.assertRaisesRegex(ValueError, 'role:operator'):
+                    demo.setup()
+                self.assertFalse(demo.STATE.exists())
+
+    def test_roundtrip_permissions_and_restart(self):
+        with tempfile.TemporaryDirectory(prefix='mynofy demo-') as temp:
             demo.STATE = Path(temp) / 'state'
-            demo.setup()
+            checkout = demo.ROOT
+            if demo.VARIANT == '2':
+                checkout = Path(temp) / 'checkout with spaces'
+                checkout.mkdir()
+                for name in ('scripts', 'examples', 'config'):
+                    (checkout / name).symlink_to(demo.ROOT / name, target_is_directory=True)
+            with patch.object(demo, 'ROOT', checkout):
+                demo.setup()
             self.assertIn(str(demo.STATE), (demo.STATE / 'AGENT-COMMANDS.md').read_text())
             self.assertNotIn('@MCP_', (demo.STATE / 'AGENT-COMMANDS.md').read_text())
+            if demo.VARIANT == '2':
+                for role, heading in [('operator', 'Operator'), ('worker-1', 'Worker 1'),
+                                      ('worker-2', 'Worker 2')]:
+                    prompt = (demo.STATE / (role + '-START.md')).read_text()
+                    self.assertIn('## ' + heading + ' –', prompt)
+                    self.assertIn(str(demo.STATE / (role + '.pk8')), prompt)
+                    self.assertNotIn('@MCP_', prompt)
+                    self.assertNotIn('@CLI_', prompt)
+                    self.assertNotIn('## Human –', prompt)
+                    self.assertEqual(sum('## ' + other + ' –' in prompt
+                                         for other in ('Operator', 'Worker 1', 'Worker 2')), 1)
             env = dict(os.environ, MYNOFY_DEMO_DIR=str(demo.STATE))
             server = None
             observer = None
@@ -49,6 +82,17 @@ class DemoTest(unittest.TestCase):
                     self.fail('Service did not become ready')
 
                 server = start()
+                if demo.VARIANT == '2':
+                    # Execute the generated fallback through a shell with a spaced checkout path.
+                    prompt = (demo.STATE / 'operator-START.md').read_text()
+                    fallback = next(line for line in prompt.splitlines()
+                                    if shlex.quote(str(checkout / 'scripts/agent-demo-2.sh')) in line)
+                    request = dict(version=1, type='poll', id='fallback', topic=demo.TOPICS[1])
+                    output = subprocess.run(
+                        ['sh', '-c', fallback], input=json.dumps(request) + '\n',
+                        env=dict(env, MYNOFY_BIN=str(demo.BIN)), capture_output=True, text=True,
+                        timeout=10, check=True)
+                    self.assertEqual(json.loads(output.stdout)['type'], 'messages')
                 for role in demo.ROLES:
                     client = demo.Client(role)
                     try:

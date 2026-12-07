@@ -27,31 +27,22 @@ pub(crate) struct Checkpoint {
 pub(crate) struct Capture {
     pub checkpoint: Checkpoint,
     /// None when a sparse selection was already compacted during capture.
-    pub persistent_topics: Option<Vec<String>>,
+    pub projection: Option<Projection>,
+}
+pub(crate) struct Projection {
+    /// Source slots in the final topic order. Only the leading selected slots
+    /// contribute records. The remaining slots contribute registry metadata.
+    pub topic_slots: Vec<u16>,
+    pub selected_count: usize,
     pub indices: Option<Vec<u32>>,
 }
 impl Capture {
-    pub(crate) fn finish(
-        self,
-        selected: &[(String, crate::config::TopicStorage)],
-        maximum: u64,
-    ) -> crate::protocol::Result<Checkpoint> {
+    pub(crate) fn finish(self, maximum: u64) -> crate::protocol::Result<Checkpoint> {
         let source = self.checkpoint;
-        let Some(persistent_topics) = self.persistent_topics else {
+        let Some(projection) = self.projection else {
             return Ok(source);
         };
-        let slots: Vec<_> = selected
-            .iter()
-            .map(|(name, _)| {
-                source
-                    .image
-                    .topics
-                    .iter()
-                    .position(|topic| topic == name)
-                    .and_then(|slot| u16::try_from(slot).ok())
-                    .ok_or_else(crate::protocol::ApiError::internal)
-            })
-            .collect::<crate::protocol::Result<_>>()?;
+        let (selected, remaining) = projection.topic_slots.split_at(projection.selected_count);
         // Bound the image itself here; Checkpoint::write and topics::save count
         // actual serialized headers and aggregate files, never live RAM topics.
         // Keep all producer bindings for unselected, previously committed topics.
@@ -65,31 +56,20 @@ impl Capture {
                 &source.image.types,
                 &source.image.blobs,
             ),
-            &slots,
+            selected,
             Checkpoint::image_limits(maximum),
-            self.indices.as_deref(),
+            projection.indices.as_deref(),
         )?;
-        for name in persistent_topics {
-            if !image.topics.contains(&name) {
-                image.topics.push(name);
-            }
-        }
-        let topics = image
-            .topics
+        image.topics.extend(
+            remaining
+                .iter()
+                .map(|&slot| source.image.topics[usize::from(slot)].clone()),
+        );
+        let topics = projection
+            .topic_slots
             .iter()
-            .map(|name| {
-                let slot = source
-                    .image
-                    .topics
-                    .iter()
-                    .position(|topic| topic == name)
-                    .ok_or_else(crate::protocol::ApiError::internal)?;
-                Ok(TopicState {
-                    head: source.topics[slot].head,
-                    policy: source.topics[slot].policy.clone(),
-                })
-            })
-            .collect::<crate::protocol::Result<_>>()?;
+            .map(|&slot| source.topics[usize::from(slot)].clone())
+            .collect();
         Ok(Checkpoint {
             image,
             revision: source.revision,

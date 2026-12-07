@@ -127,12 +127,13 @@ length/character set the poll start to the active start. The current cursor does
 stock search, older positions are searched in the ordered index.
 
 **Limit of the compact index:** After 62^8 assumptions, an old index is no longer unique.
-Clients are not allowed to keep their progress over a full cycle. Restart and reinvestment reset
-positions. An old position initially triggers a return to the active start in the future, but
-can appear valid again after catching up with the new stock. The cursor does not reliably detect
-such restarts; after a known restart, the application must deliberately start again without
-`after`. No generation recognition or MAC guarantee for poll cursors claim. Previous long poll
-cursors also trigger a return to the active start.
+Clients must advance their read position within a full cycle. Topic
+recreation or a restart without restored content resets the topic head.
+Content restore recovers the saved topic head, so a raw cursor can still
+resolve against that head. Raw cursors carry no boot identity or MAC.
+Managed clients discard saved cursors when they detect a new owner boot
+and replay the active set without `after`. Applications using raw cursors
+can make the same choice using the owner boot ID.
 
 Producer-Listen-Cursor ( `list_messages.cursor` / `messages_page.next_cursor` ) remain separate
 from it: they carry snapshot water level, filter and drain and are still Base64URL( JSON ) plus

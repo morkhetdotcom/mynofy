@@ -18,16 +18,15 @@ security store for `serve`.
 Auth-Welcome now includes:
 
 ```json
-{"version":1,"type":"auth_welcome","request_id":"auth-proof","client_id":"client:ed25519:…","service_id":"local","restart_counter":12}
+{"version":1,"type":"auth_welcome","request_id":"auth-proof","client_id":"client:ed25519:…","service_id":"local","restart_counter":12,"boot_id":"ABEiM0RVZneImaq7zN3u/w=="}
 ```
 
 The admin status provides the same counter. Current owners also send a random 128-bit `boot_id`
 in the `AuthWelcome`, which is new at each start and lies outside the stored snapshots. Stored
 cursors use this identifier for continuation. A restorer can repeat the counter and still
 receive a fresh boot ID. It does not appear in every message record or cursor. The eight-digit
-cursor format remains unchanged. In the prototype, the field is optionally represented in order
-to distinguish missing values of valid 0; the client explicitly requests its presence when
-authenticating.
+cursor format remains unchanged. The owner includes the boot ID without a client request. Legacy owners can
+omit it. In that case the client falls back to the restart counter.
 
 <a id="client-fortschritt-und-replay"></a>
 

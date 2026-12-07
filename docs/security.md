@@ -4,6 +4,22 @@ mynofy uses explicit client registration, owner-controlled topic permissions, an
 separate trust for clients and service peers. There is no anonymous topic access
 or automatic enrollment of a key simply because a client can connect.
 
+## Post-quantum target for v1.0.0
+
+The v1.0.0 security target covers all three areas:
+
+- TLS must support post-quantum key establishment and endpoint authentication
+  on direct service connections and on each TLS layer in a tunnel.
+- Client authentication must support post-quantum proof of key possession,
+  including for Unix socket clients and during key rotation. Migration must
+  preserve stable client IDs, topic permissions and message ownership.
+- Service peers must support post-quantum mutual authentication, including
+  the certificate chains used to establish peer trust.
+
+These are planned capabilities. The current client challenge uses Ed25519.
+The algorithm profiles, migration policy and compatibility rules remain
+design decisions.
+
 ## Client identity and authorization
 
 A client owns an Ed25519 keypair. The service stores the public key; a bounded

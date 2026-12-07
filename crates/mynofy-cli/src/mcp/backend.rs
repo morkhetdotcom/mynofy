@@ -13,7 +13,7 @@ pub(super) struct Config {
     owner_ca: Option<PathBuf>,
     owner_name: Option<String>,
     #[cfg(unix)]
-    checkpoint: Option<checkpoint::Shared>,
+    pub(super) checkpoint: Option<checkpoint::Shared>,
 }
 impl Config {
     pub(super) fn parse(flags: &BTreeMap<String, String>) -> Result<Self, BoxError> {
@@ -209,16 +209,21 @@ impl Backend {
                     .as_str()
                     .expect("validated receipt")
                     .to_owned();
-                if !checkpoint.lock().await.has_receipt(&topic, &receipt) {
+                let checkpoint_state = checkpoint.lock().await;
+                let needs_sync = checkpoint_state.needs_sync();
+                if !needs_sync && !checkpoint_state.has_receipt(&topic, &receipt) {
                     return checkpoint::stale_receipt();
                 }
-                let (response, error) = self
-                    .owner_call(Some(json!({
-                        "type":"get_permissions","version":1,"topic":topic
-                    })))
-                    .await;
-                if error {
-                    return tool_result(response, true);
+                drop(checkpoint_state);
+                if !needs_sync {
+                    let (response, error) = self
+                        .owner_call(Some(json!({
+                            "type":"get_permissions","version":1,"topic":topic
+                        })))
+                        .await;
+                    if error {
+                        return tool_result(response, true);
+                    }
                 }
                 let welcome = self.welcome.clone();
                 let state = request.get("state").cloned();
@@ -231,9 +236,17 @@ impl Backend {
                     )
                 })
                 .await
-                .unwrap_or_else(|_| tool_result(json!({"code":"checkpoint_write_failed"}), true));
+                .unwrap_or_else(|_| {
+                    tool_result(json!({
+                        "code":"checkpoint_outcome_unknown",
+                        "message":"The local write did not return a result. Reopen the checkpoint and reconcile its visible state."
+                    }), true)
+                });
             }
             _ => {}
+        }
+        if let Some(response) = checkpoint.lock().await.poll_wait(topic) {
+            return response;
         }
         if self.connect().await.is_err() {
             return tool_result(connection_error(), true);

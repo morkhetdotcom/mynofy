@@ -24,6 +24,13 @@ mynofy admin content status TOPIC --socket .local/unix/run/mynofy-admin.sock
 
 `health` returns `ready`, `service_id` and `restart_counter`. It checks the local admin endpoint and broker readiness. Use `status` for storage or network diagnostics.
 
+Budget readiness, full diagnostics, snapshot capture and save completion
+separately. Use `health` for frequent checks and choose a `status` interval
+based on response size and the number of configured persistent topics. Measure
+poll latency while capturing saves on the intended workload, then size and
+schedule save groups to fit the capture-latency budget. The writer runs after
+capture. Measure its completion time separately on the target storage.
+
 `status` reports service identity, client/key/session/topic counts,
 `resident_messages`, charged message bytes, limits, security/content persistence
 health and service links. `resident_messages` is the constant-time resident record count, including expired records awaiting normal bounded cleanup. It is not an exact active-message count. Session validation and configured metadata processing remain; this is not a constant-time claim for arbitrary metadata sizes.
@@ -82,7 +89,7 @@ All calls need `--socket PATH`; the following examples use a shortened placehold
 | `mynofy admin clients get CLIENT --socket PATH` | View public keys, token IDs, expiry and validity and session information. |
 | `mynofy admin clients add --public-key FILE --socket PATH` | Register new stable identity from the first public key, initially without topic rights. |
 | `mynofy admin clients disable CLIENT --socket PATH` | Lock the client and invalidate its sessions. |
-| `mynofy admin clients enable CLIENT --socket PATH` | Re-allow client; new registration required. |
+| `mynofy admin clients enable CLIENT --socket PATH` | Re-enable the client. Reconnect using a registered, valid key. |
 | `mynofy admin keys revoke TOKEN --socket PATH` | Revoke a registered key and invalidate its Sessions/Challenges. |
 | `mynofy admin keys add CLIENT --public-key FILE --socket PATH` | Add a key explicitly assigned by the operator, for example for resetting after key loss. |
 | `mynofy admin acl get CLIENT TOPIC --socket PATH` | Request rights of a client on an exact local topic. |

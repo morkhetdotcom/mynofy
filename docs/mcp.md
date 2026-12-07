@@ -62,7 +62,7 @@ automatically changed. stdout contains only JSON - RPC lines; diagnosis goes aft
 | `mynofy_list_messages` | List your own active original messages and available status data. |
 | `mynofy_get_message` | Read your own active original message. |
 | `mynofy_get_permissions` | Request current own rights on an exact topic. |
-| `mynofy_get_catalog` | Query built-in catalog; defaults `name: mynofy`, `catalog_version: 1`. |
+| `mynofy_get_catalog` | Return the correlated built-in catalog response. Callers verify the definition’s name and version. Defaults `name: mynofy`, `catalog_version: 1`. |
 
 The toolset is fixed and listed deterministically. Unsupported tool names, additional arguments
 and inadmissible values are rejected before a broker call. The owner remains relevant for actual
@@ -88,7 +88,8 @@ mynofy mcp --socket /path/mynofy.sock --key /path/agent.pk8 --owner local \
 
 1. Call `mynofy_checkpoint_status` with `{"topic":"project/work"}` to load the
    last committed cursor and optional workflow state without contacting the owner.
-   `committed_cursor` and `committed_owner` describe the stored checkpoint.
+   `committed_cursor` and `committed_owner` describe the checkpoint visible at the file path. Check `durability`
+   before using it to resume work.
    `cursor` reflects any reset already observed by this process.
    `owner_context: unchecked` means no owner session is available; `cached`
    means `observed_owner` describes the last authentication on the current
@@ -97,7 +98,9 @@ mynofy mcp --socket /path/mynofy.sock --key /path/agent.pk8 --owner local \
    `structuredContent.type` is `poll_deferred`, schedule the next attempt
    using `retry_after_ms`. The default interval is 30 seconds. The workflow
    or human can set `interval_ms` from 1,000 to 3,600,000. Calls made during
-   a cooldown return immediately without polling the broker.
+   a cooldown return immediately, even when the owner is offline. When
+   a poll is due, a reconnected session applies the owner boot identity
+   before choosing a cursor.
 3. Process the page or record the pending work, then call
    `mynofy_checkpoint_commit` with its topic and `checkpoint_receipt` as
    `receipt`. You may also supply a `state` object of up to 16 KiB, for
@@ -107,6 +110,12 @@ mynofy mcp --socket /path/mynofy.sock --key /path/agent.pk8 --owner local \
    leaves the previous checkpoint and receipt intact. Reduce the proposed
    state or free space before retrying. A committed page with `has_more: true` allows immediate
    catch-up. An empty page can also be committed.
+
+Budget checkpoint writes separately from broker and admin requests. Every
+commit serializes the whole checkpoint and synchronizes the replacement
+file and its directory. Measure commit latency at the largest expected
+checkpoint size on the target filesystem and use that result when choosing
+a polling cadence. See [admin latency budgets](admin-api.md#basic-status-and-explicit-storage-diagnostics).
 
 The local file is private, contains plaintext application state, and is locked
 to one process. Checkpoints are bound to the authenticated
@@ -123,7 +132,20 @@ application's own records before acting.
 
 The MCP host controls workflow deadlines and cancellation. It can wait between
 attempts without occupying the MCP connection. Cancellation during a checkpoint
-write can leave a committed result. Read checkpoint status to reconcile it.
+write can leave a replaced file. Read checkpoint status to reconcile it.
+
+- `checkpoint_write_failed` means the file was not replaced. Retry the same
+  receipt if appropriate.
+- `checkpoint_sync_uncertain` means the new cursor and state are visible,
+  including through status, and directory synchronization failed. Managed
+  polling and other checkpoint commits pause. Retry the original receipt
+  to synchronize the existing replacement without contacting the owner or
+  rewriting its state.
+- Status reports `durability: confirmed` after a successful local sync,
+  `uncertain` while that sync is pending, `observed` for data read on
+  startup, and `empty` for a checkpoint with no stored data. After a process
+  restart the receipt is gone. Reconcile the observed state with any
+  external work before continuing.
 Commit checks the owner with a read-only request before writing locally.
 A lost connection or newly observed owner boot prevents that receipt from
 advancing the checkpoint. The probe consumes one authenticated request

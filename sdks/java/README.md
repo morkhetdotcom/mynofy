@@ -21,7 +21,7 @@ In his own Maven project:
 <dependency>
   <groupId>dev.mynofy</groupId>
   <artifactId>mynofy-client</artifactId>
-  <version>0.4.0-SNAPSHOT</version>
+  <version>0.5.0-SNAPSHOT</version>
 </dependency>
 ```
 
@@ -66,11 +66,13 @@ class LocalExample {
 }
 ```
 
-`poll` reads a page immediately; at `has_more` more pages with `next_cursor`
-collect. save cursor only after processing or permanently own takeover. `null` reads the active
-stock again. read again after a known restart using `info().restartCounter()` without cursor and
-compare it with local work status. SDK does not store any progress and does not confirm
-automatically. Poll reads without recording reader state; the client keeps its progress locally.
+Use `next_cursor` to fetch more pages when `has_more` is true. Save the
+cursor after processing the page or durably recording pending work. Compare
+`info().bootId()` between authenticated sessions and poll with a null cursor
+if the boot ID changes, appears, or disappears. If both sessions have no boot
+ID, compare `info().restartCounter()`; a zero or missing counter cannot
+establish continuity. The application stores its own progress.
+
 
 <a id="wss-und-unix-sicherheit"></a>
 

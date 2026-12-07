@@ -205,3 +205,118 @@ fn mcp_topic_validation_applies_the_utf8_byte_limit() {
         assert!(tools::command("mynofy_checkpoint_status", &json!({"topic":topic})).is_err());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_managed_poll_reports_local_sync_uncertainty_when_owner_is_offline() {
+    use std::os::unix::fs::DirBuilderExt;
+    use tokio::io::split;
+
+    let suffix = u64::from_ne_bytes(protocol::crypto::random().unwrap());
+    let path = std::env::temp_dir().join(format!("mcp-recovery-{suffix:016x}"));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(path);
+    let key = dir.0.join("key");
+    std::fs::write(&key, protocol::crypto::generate_key().unwrap()).unwrap();
+    let config = backend::Config::parse(&BTreeMap::from([
+        (
+            "--socket".into(),
+            dir.0.join("offline").display().to_string(),
+        ),
+        (
+            "--checkpoint".into(),
+            dir.0.join("state").display().to_string(),
+        ),
+        ("--key".into(), key.display().to_string()),
+        ("--owner".into(), "owner".into()),
+        ("--client-id".into(), "client".into()),
+    ]))
+    .unwrap();
+    let receipt = {
+        let mut state = config.checkpoint.as_ref().unwrap().lock().await;
+        state
+            .bind(&protocol::pb::AuthWelcome {
+                service_id: "owner".into(),
+                client_id: "client".into(),
+                restart_counter: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        state.begin("work", Duration::from_secs(30)).unwrap();
+        let receipt = state
+            .page("work", &json!({"next_cursor":"00000001"}))
+            .unwrap();
+        let failed =
+            state.commit_with_sync("work", &receipt, Some(&json!({"step":1})), None, |_| {
+                Err(std::io::Error::other("injected directory sync failure").into())
+            });
+        assert_eq!(
+            failed["structuredContent"]["code"],
+            "checkpoint_sync_uncertain"
+        );
+        receipt
+    };
+    let (host, server) = tokio::io::duplex(8192);
+    let (input, output) = split(server);
+    let service = tokio::spawn(serve(config, input, output));
+    let (read, mut write) = split(host);
+    let mut lines = BufReader::new(read).lines();
+    let calls = [
+        (
+            1,
+            "mynofy_connection_info",
+            json!({}),
+            "code",
+            "connection_failed",
+        ),
+        (
+            2,
+            "mynofy_poll_next",
+            json!({"topic":"work"}),
+            "code",
+            "checkpoint_sync_uncertain",
+        ),
+        (
+            3,
+            "mynofy_checkpoint_status",
+            json!({"topic":"work"}),
+            "durability",
+            "uncertain",
+        ),
+        (
+            4,
+            "mynofy_checkpoint_commit",
+            json!({"topic":"work","receipt":receipt,"state":{"step":2}}),
+            "durability",
+            "confirmed",
+        ),
+    ];
+    for (id, name, arguments, field, expected) in calls {
+        let mut request = modern(id, "tools/call", json!({"name":name,"arguments":arguments}));
+        request.push(b'\n');
+        write.write_all(&request).await.unwrap();
+        let line = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        let data = &response["result"]["structuredContent"];
+        assert_eq!(data[field], expected, "{response}");
+        if id >= 3 {
+            assert_eq!(data["state"], json!({"step":1}));
+            assert_eq!(data["committed_cursor"], "00000001");
+        }
+    }
+    write.shutdown().await.unwrap();
+    service.await.unwrap().unwrap();
+}

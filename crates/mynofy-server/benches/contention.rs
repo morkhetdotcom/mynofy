@@ -57,7 +57,12 @@ fn data(e: &mut Engine, c: Command, now: u64) -> serde_json::Value {
     };
     v
 }
-async fn run(n: usize, size: usize, operation: String) -> Result<(), BoxError> {
+async fn run(
+    n: usize,
+    size: usize,
+    operation: String,
+    inventory: Option<usize>,
+) -> Result<(), BoxError> {
     let directory = Directory(std::env::temp_dir().join(format!(
         "mynofy-m1-{}-{}",
         std::process::id(),
@@ -117,8 +122,8 @@ async fn run(n: usize, size: usize, operation: String) -> Result<(), BoxError> {
             t
         })
         .collect();
-    if operation == "save-many" {
-        for index in 0..1000 {
+    if operation == "save-many" || inventory.is_some() {
+        for index in 0..inventory.map_or(1000, |total| total - 2) {
             let mut topic = base.clone();
             topic.name = format!("load/empty-{index}");
             topic.acl = Some(Vec::new());
@@ -283,7 +288,14 @@ async fn run(n: usize, size: usize, operation: String) -> Result<(), BoxError> {
                 "save-selective" => data(
                     &mut guard,
                     Command::ContentSave {
-                        topics: Some(vec!["load/live".into()]),
+                        topics: Some(vec![
+                            if inventory.is_some() {
+                                "load/empty-0"
+                            } else {
+                                "load/live"
+                            }
+                            .into(),
+                        ]),
                     },
                     now,
                 ),
@@ -343,25 +355,30 @@ async fn run(n: usize, size: usize, operation: String) -> Result<(), BoxError> {
                 json!({"phase":"requests","worker":if i==0{"publish"}else{"poll"},"window":p,"latency":quantiles(&durations),"lock_wait":quantiles(&wait),"lock_hold":quantiles(&hold)})
             );
         }
-        let overlap: Vec<_> = samples
-            .iter()
-            .filter(|s| {
-                admin.iter().chain(&observations).any(|a| {
-                    s.start < a["end_ns"].as_u64().unwrap()
-                        && s.end > a["start_ns"].as_u64().unwrap()
+        for (window, status) in [
+            ("capture_overlap", &[][..]),
+            ("overlap", observations.as_slice()),
+        ] {
+            let overlap: Vec<_> = samples
+                .iter()
+                .filter(|s| {
+                    admin.iter().chain(status).any(|a| {
+                        s.start < a["end_ns"].as_u64().unwrap()
+                            && s.end > a["start_ns"].as_u64().unwrap()
+                    })
                 })
-            })
-            .collect();
-        let times: Vec<_> = overlap.iter().map(|s| s.end - s.start).collect();
-        let wait: Vec<_> = overlap.iter().map(|s| s.wait).collect();
-        println!(
-            "{}",
-            json!({"phase":"overlap","worker":if i==0{"publish"}else{"poll"},"latency":quantiles(&times),"lock_wait":quantiles(&wait)})
-        );
+                .collect();
+            let times: Vec<_> = overlap.iter().map(|s| s.end - s.start).collect();
+            let wait: Vec<_> = overlap.iter().map(|s| s.wait).collect();
+            println!(
+                "{}",
+                json!({"phase":window,"worker":if i==0{"publish"}else{"poll"},"latency":quantiles(&times),"lock_wait":quantiles(&wait)})
+            );
+        }
     }
     println!(
         "{}",
-        json!({"phase":"admin","operation":operation,"messages_prefilled":n,"payload_bytes":size,"samples":admin,"completion_status_samples":observations,"transport":"none","parallel_workers":2,"request_generation_timed":false,"writer":"real unencrypted temporary topic files; capture is synchronous","completion_status_interval_ms":125})
+        json!({"phase":"admin","operation":operation,"persistent_topic_count":many_topics.len(),"messages_prefilled":n,"payload_bytes":size,"samples":admin,"completion_status_samples":observations,"transport":"none","parallel_workers":2,"request_generation_timed":false,"writer":"real unencrypted temporary topic files; capture is synchronous","completion_status_interval_ms":125})
     );
     drop(e);
     Ok(())
@@ -374,8 +391,12 @@ fn main() -> Result<(), BoxError> {
     if !(2000..=100000).contains(&n) || !(1..=4096).contains(&size) {
         return Err("Invalid workload".into());
     }
+    let inventory = args.get(4).map(|s| s.parse::<usize>()).transpose()?;
+    if inventory.is_some_and(|total| op != "save-selective" || !(3..=10_000).contains(&total)) {
+        return Err("Topic inventory is supported only for save-selective (3–10000 topics)".into());
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(run(n, size, op))
+        .block_on(run(n, size, op, inventory))
 }

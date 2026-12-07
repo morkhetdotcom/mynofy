@@ -98,7 +98,7 @@ fn definitions() -> &'static Value {
             true,
         ),
     ];
-    let tools:Vec<_>=definitions.into_iter().map(|(name,description,input,read,idempotent)|json!({"name":name,"description":description,"inputSchema":input,"annotations":{"readOnlyHint":read,"destructiveHint":false,"idempotentHint":idempotent,"openWorldHint":name!="mynofy_checkpoint_commit" && name!="mynofy_checkpoint_status"}})).collect();
+    let tools:Vec<_>=definitions.into_iter().map(|(name,description,input,read,idempotent)|json!({"name":name,"description":description,"inputSchema":input,"annotations":{"readOnlyHint":read,"destructiveHint":name=="mynofy_checkpoint_commit","idempotentHint":idempotent,"openWorldHint":name!="mynofy_checkpoint_commit" && name!="mynofy_checkpoint_status"}})).collect();
     json!({"tools":tools})
     })
 }

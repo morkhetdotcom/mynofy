@@ -664,7 +664,7 @@ impl Startup {
                         if let Some(fence) = security {
                             fence.wait()?;
                         }
-                        let checkpoint = capture.finish(&selected, maximum)?;
+                        let checkpoint = capture.finish(maximum)?;
                         topics::save(
                             &self.store,
                             &checkpoint,

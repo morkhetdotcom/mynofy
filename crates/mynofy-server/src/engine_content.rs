@@ -1,7 +1,7 @@
 use super::*;
 use crate::content::{
     Checkpoint,
-    checkpoint::{Capture, TopicState},
+    checkpoint::{Capture, Projection, TopicState},
 };
 impl Engine {
     pub fn enable_topic_storage(
@@ -133,13 +133,27 @@ impl Engine {
             ));
         }
         content.reserve_working(working);
-        let persistent_topics: Vec<_> = self
-            .config
-            .topics
+        // Preserve the projection order: selected topics first, then the
+        // remaining persistent topics in configuration order.
+        let mut topic_slots: Vec<_> = selected
             .iter()
-            .filter(|topic| topic.owner_id == self.config.service.id && topic.storage.persistent())
-            .map(|topic| topic.name.clone())
+            .map(|(name, _)| self.topics[name].slot)
             .collect();
+        let selected_count = topic_slots.len();
+        let mut included = vec![false; self.topic_names.len()];
+        for &slot in &topic_slots {
+            included[usize::from(slot)] = true;
+        }
+        topic_slots.extend(
+            self.config
+                .topics
+                .iter()
+                .filter(|topic| {
+                    topic.owner_id == self.config.service.id && topic.storage.persistent()
+                })
+                .map(|topic| self.topics[&topic.name].slot)
+                .filter(|&slot| !included[usize::from(slot)]),
+        );
         let mut projection_indices = None;
         let mut deferred = broad;
         let mut image = if broad {
@@ -191,27 +205,23 @@ impl Engine {
                 projection_indices = Some(selected_slots);
                 image
             } else {
-                let slots: Vec<_> = selected
-                    .iter()
-                    .map(|(name, _)| self.topics[name].slot)
-                    .collect();
                 crate::message_image::MessageImage::selected_slots(
                     &self.config.service.id,
                     &self.client_names,
                     &self.topic_names,
                     (&self.records, &self.content_types, &self.payloads),
-                    &slots,
+                    &topic_slots[..selected_count],
                     Checkpoint::image_limits(content.maximum),
                     indices(),
                 )?
             }
         };
         if !deferred {
-            for name in &persistent_topics {
-                if !image.topics.contains(name) {
-                    image.topics.push(name.clone());
-                }
-            }
+            image.topics.extend(
+                topic_slots[selected_count..]
+                    .iter()
+                    .map(|&slot| self.topic_names[usize::from(slot)].clone()),
+            );
         }
         let produced = self
             .client_names
@@ -236,8 +246,11 @@ impl Engine {
                 produced,
                 topics,
             },
-            persistent_topics: deferred.then_some(persistent_topics),
-            indices: projection_indices,
+            projection: deferred.then_some(Projection {
+                topic_slots,
+                selected_count,
+                indices: projection_indices,
+            }),
         })
     }
     // Private and called exactly once by the constructor. No live restore/reload API exists.

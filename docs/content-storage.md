@@ -271,14 +271,34 @@ Targeted process terminations, ENOSPC/EIO and the offline commands `inspect` / `
 
 ## Content working-memory admission
 
-`limits.max_content_working_bytes` defaults to 268435456 bytes (256 MiB), accepts
-nonnegative byte counts representable on the host, and controls conservative runtime save admission separately from `max_active_message_bytes` and the disk limit `max_snapshot_bytes`. Zero rejects saves. The estimate accounts for six times allocated record/blob/type storage, pair/index and registry allowances, plus 1 MiB of fixed headroom. It currently considers the whole engine even for a selected-topic save. A rejection returns `content_memory_budget_exceeded` before capture and releases the save slot. `content_storage.working_memory_reserved_bytes` in admin status reports the admitted estimate while capture/writing is in progress, then returns to zero.
+`limits.max_content_working_bytes` defaults to 268435456 bytes (256 MiB).
+It controls runtime save admission separately from `max_active_message_bytes`
+and the disk limit `max_snapshot_bytes`. Zero rejects saves. Each estimate
+includes shared client and topic registries and 1 MiB of fixed headroom.
 
-Only one content capture/write runs per engine. Broad saves pin initialized record and payload blocks under the owner lock, together with producer counters, topic heads/policies, expiry cutoff and ID reservations. The worker selects and compacts this immutable epoch before writing. A later live mutation copies only its affected shared block; an ordinary unique write performs no atomic referencecount operation. When the last snapshot is gone, a subsequent write recovers the original unique buffer without copying it.
+- **Broad capture** reserves for the allocated record and payload arenas and
+  content-type table. It pins initialized blocks under the owner lock. The
+  writer selects and compacts records from that immutable capture. Live
+  writes copy a block only while it is shared.
+- **Selective capture** reserves for active bytes in the selected topics and
+  shared registry metadata. Small selections copy only selected records.
+  Larger selections can also reserve for the referenced record chunks,
+  blob pages and potential copy-on-write copies, then project records on
+  the writer. If those additional pins exceed the budget, the owner uses
+  the compact copy path.
 
-For smaller selections, the existing topic indexes capture only selected records under the lock, without pinning unrelated RAM payload pages. Saves with no selected records do not pin empty retained arenas. Unselected persistent-topic metadata remains bound to the same epoch; RAM-only content is never written. No wire or disk format changes.
+A broad capture whose estimate exceeds the budget can fall back to selective
+capture. If the selective estimate also exceeds the limit, the owner returns
+`content_memory_budget_exceeded` before capture and releases the save slot.
+Unselected persistent-topic metadata remains bound to the same capture.
+The persisted generation excludes unrelated RAM-only records.
 
-A queued save is not a completed save: compaction/size validation, encryption and I/O may fail on the worker. Such failures preserve the previous manifest, keep changes dirty and release the save slot/working-memory reservation. Check status for completion. A compatible single-topic image is borrowed by the writer rather than copied again. Capture still has bounded-by-data metadata and copy-on-write costs; it is not lock-free. This setting is an admission estimate, not a hard allocator or process RSS cap. Startup/offline loading, transport buffers, normal live-message growth and allocator retention require separate headroom. Per-response transport limits remain independent. See the [storage and restart guide](restart-and-storage.md).
+Only one capture/write runs per engine. Admin status reports the estimate as
+`content_storage.working_memory_reserved_bytes` until the save finishes.
+This is an admission estimate. Process RSS also depends on live-message
+growth, startup and offline loading, transport buffers and allocator
+retention. A queued save can still fail during projection, size validation,
+encryption or I/O. Inspect completion status for the final outcome.
 
 ## Security dependency of a content save
 
@@ -297,12 +317,9 @@ The content lock file records whether the store is fresh or has committed a mani
 `max_snapshot_bytes` limits the encoded files of the next committed generation,
 including its manifest. A multi-topic save counts unchanged files plus the new versions of all selected topics; replaced old versions are excluded together, so growing one selected topic and shrinking another is independent of selection order. Staging still needs physical disk space for old and new slots until commit.
 
-Live RAM-topic names and policies do not consume the encoded snapshot budget. Projection limits bound the image itself; the bounded encoder and aggregate writer count actual serialized controls and files. The separate working-memory admission may conservatively include the entire live owner. Check save completion and errors through status; an accepted queue request is not a commit receipt.
+Live RAM-topic names and policies do not consume the encoded snapshot budget. Projection limits bound the image itself; the bounded encoder and aggregate writer count actual serialized controls and files. Working-memory admission depends on the [capture path](#content-working-memory-admission). Check save completion and errors through status; an accepted queue request is not a commit receipt.
 
 After the manifest commits, failed deletion of old topic slots appears as `cleanup_error` in content status. The writer retries cleanup after one second using the latest committed manifest as its keep set. Save revision and save errors continue to report the commit itself.
-
-Selective saves reserve working memory from the selected records and shared metadata. Larger selections can pin the record chunks and blob pages they reference, then project an independent compact image on the writer. The reservation includes pinned blocks and potential detached live copies. Small selections and selections whose pins would exceed the budget use a compact capture directly. A broad capture that exceeds the working budget can fall back to selective capture. Neither path includes unrelated RAM messages in the persisted generation.
-
 
 Autosave retry is configured under `content_storage.autosave_retry`. Its defaults are `enabled: true`, `initial_delay_seconds: 1` and `max_delay_seconds: 60`. A dirty scheduled topic whose save failed is retried with doubling delay up to the configured maximum. The regular interval resumes after success. An uncertain manifest pauses saves and reports `requires_restart`.
 

@@ -69,12 +69,13 @@ func main() {
 }
 ```
 
-`Poll` does not start a background loop. `has_more` more pages immediately
-Retrieve. Save the cursor only after own processing or permanent takeover. Read it again without
-cursor after a known service restart using `Info().RestartCounter` and compare it with local
-state. No automatic professional confirmation, no status file and no automatic repetition of
-professional actions. Poll reads without recording reader state; the client keeps its progress
-locally.
+Use `next_cursor` to fetch more pages when `has_more` is true. Save the
+cursor after processing the page or durably recording pending work. Compare
+`Info().BootID` between authenticated sessions and poll without a cursor if
+the boot ID changes, appears, or disappears. If both sessions have no boot
+ID, compare `Info().RestartCounter`; a zero or missing counter cannot
+establish continuity. The application stores its own progress.
+
 
 <a id="wss-und-weitere-operationen"></a>
 

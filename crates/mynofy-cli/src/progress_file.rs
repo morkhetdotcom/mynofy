@@ -35,7 +35,7 @@ impl ProgressFile {
         let lock: File = openat(
             CWD,
             Path::new(&lock_path),
-            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )?
         .into();
@@ -44,7 +44,7 @@ impl ProgressFile {
         let state = match openat(
             CWD,
             &path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         ) {
             Ok(fd) => {
@@ -76,6 +76,15 @@ impl ProgressFile {
     }
 
     pub fn save_encoded(&self, bytes: &[u8]) -> Result<(), BoxError> {
+        self.publish(bytes, Self::sync_parent)?
+    }
+
+    /// Outer errors occur before replacement. The inner result reports directory durability.
+    pub fn publish(
+        &self,
+        bytes: &[u8],
+        sync_parent: impl FnOnce(&Self) -> Result<(), BoxError>,
+    ) -> Result<Result<(), BoxError>, BoxError> {
         let parent = self.path.parent().ok_or("Missing progress parent")?;
         // Never open/truncate a pre-existing staging file, even if it is private.
         let (mut file, mut temporary) = (0..16)
@@ -114,6 +123,10 @@ impl ProgressFile {
             &self.path,
         )?;
         temporary.0 = None;
+        Ok(sync_parent(self))
+    }
+
+    pub fn sync_parent(&self) -> Result<(), BoxError> {
         File::open(self.path.parent().ok_or("Missing progress parent")?)?.sync_all()?;
         Ok(())
     }

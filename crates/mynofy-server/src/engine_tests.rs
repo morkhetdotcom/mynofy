@@ -4470,17 +4470,18 @@ fn captured_content_is_an_owned_epoch_across_live_expiry_reuse_and_registry_chan
     assert_eq!(ram["type"], "result");
     e.content.as_ref().unwrap().reserve().unwrap();
     let selection = vec![
+        ("other".into(), TopicStorage::Manual { encrypted: false }),
         (
             "local/events".into(),
             TopicStorage::Manual { encrypted: false },
         ),
-        ("other".into(), TopicStorage::Manual { encrypted: false }),
     ];
     // Keep only one RAM record, then create enough persistent records for broad capture.
     for _ in 0..8 {
         publish(&mut e, a, json!({"snapshot":"extra"}), NOW);
     }
     let capture = e.capture_content(&selection).unwrap();
+    assert!(capture.projection.as_ref().unwrap().indices.is_none());
     let old_head = e.topics["local/events"].head;
     let old_next = e.next_message;
     let old_produced: Vec<_> = e
@@ -4506,12 +4507,13 @@ fn captured_content_is_an_owned_epoch_across_live_expiry_reuse_and_registry_chan
         later,
     )
     .unwrap();
-    let image = capture.finish(&selection, 128 * 1024 * 1024).unwrap();
+    let image = capture.finish(128 * 1024 * 1024).unwrap();
     assert_eq!(image.image.message_count(), 10);
     assert_eq!(image.next_message, old_next);
     assert_eq!(image.produced, old_produced);
     assert_eq!(image.cutoff, NOW);
-    assert_eq!(image.topics[0].head, old_head);
+    assert_eq!(image.topics[0].head, 1);
+    assert_eq!(image.topics[1].head, old_head);
     assert_eq!(image.image.clients.len(), 2);
     let captured_other = image
         .image
@@ -4526,7 +4528,7 @@ fn captured_content_is_an_owned_epoch_across_live_expiry_reuse_and_registry_chan
         "application/other"
     );
 
-    assert_eq!(image.image.topics, vec!["local/events", "other"]);
+    assert_eq!(image.image.topics, vec!["other", "local/events"]);
     assert_eq!(
         image
             .image
@@ -4566,6 +4568,14 @@ fn selected_save_ignores_large_ram_topics_and_never_writes_their_content() {
         encrypted: false,
     };
     f.cfg.topics[1].storage = TopicStorage::Ram {};
+    let mut archive = f.cfg.topics[0].clone();
+    archive.name = "archive".into();
+    archive.storage = TopicStorage::Manual { encrypted: false };
+    archive.policy = Some(Policy {
+        default_ttl_seconds: 42,
+        max_ttl_seconds: 3600,
+    });
+    f.cfg.topics.insert(0, archive);
     f.cfg.content_storage.as_mut().unwrap().max_snapshot_bytes = 65536;
     f.cfg.limits.client_burst = 1000;
     f.cfg.limits.max_content_working_bytes = 2 * 1024 * 1024;
@@ -4617,6 +4627,10 @@ fn selected_save_ignores_large_ram_topics_and_never_writes_their_content() {
             TopicStorage::Manual { encrypted: false },
         )])
         .unwrap();
+    assert!(capture.projection.is_none());
+    assert_eq!(capture.checkpoint.image.topics, ["local/events", "archive"]);
+    assert_eq!(capture.checkpoint.topics[0].head, 1);
+    assert_eq!(capture.checkpoint.topics[1].policy.default_ttl_seconds, 42);
     assert_eq!(capture.checkpoint.image.message_count(), 1);
     assert!(capture.checkpoint.image.blobs.allocated_bytes() < 65536);
     drop(capture);
@@ -5075,6 +5089,13 @@ fn sparse_worker_projection_keeps_only_selected_payloads_from_capture_epoch() {
     let mut f = fixture();
     let _store = content_fixture(&mut f, ContentEncryption::None);
     f.cfg.topics[1].storage = TopicStorage::Ram {};
+    let mut archive = f.cfg.topics[0].clone();
+    archive.name = "archive".into();
+    archive.policy = Some(Policy {
+        default_ttl_seconds: 42,
+        max_ttl_seconds: 3600,
+    });
+    f.cfg.topics.insert(0, archive);
     let mut e = Engine::new(f.cfg, NOW).unwrap();
     let producer = e.clients[&f.ids[0]].slot;
     for _ in 0..300 {
@@ -5098,7 +5119,17 @@ fn sparse_worker_projection_keeps_only_selected_payloads_from_capture_epoch() {
     )];
     e.content.as_ref().unwrap().reserve().unwrap();
     let snapshot = e.capture_content(&selection).unwrap();
-    assert_eq!(snapshot.indices.as_ref().unwrap().len(), 300);
+    assert_eq!(
+        snapshot
+            .projection
+            .as_ref()
+            .unwrap()
+            .indices
+            .as_ref()
+            .unwrap()
+            .len(),
+        300
+    );
     let first = e.records.iter().next().unwrap().id().to_string();
 
     for _ in 0..16 {
@@ -5115,7 +5146,10 @@ fn sparse_worker_projection_keeps_only_selected_payloads_from_capture_epoch() {
     )
     .unwrap();
 
-    let projected = snapshot.finish(&selection, 128 * 1024 * 1024).unwrap();
+    let projected = snapshot.finish(128 * 1024 * 1024).unwrap();
+    assert_eq!(projected.image.topics, ["local/events", "archive"]);
+    assert_eq!(projected.topics[0].head, 300);
+    assert_eq!(projected.topics[1].policy.default_ttl_seconds, 42);
     assert_eq!(projected.image.message_count(), 300);
     let message = projected.image.message(&first).unwrap();
     assert_eq!(

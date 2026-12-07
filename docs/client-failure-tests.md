@@ -40,7 +40,8 @@ intervals to verify behavior.
   poll behavior.
 - Offline discovery and separation of supported MCP protocol modes.
 
-The script runs the MCP and review follow-up integration suites. The core model and
+The script runs the `failure_clients` and `mcp` integration targets.
+The `review_followup` target runs with `cargo test --locked --workspace`. The core model and
 mutation cases run through `scripts/test-core-functional.sh`.
 Storage interruption cases run through `scripts/test-storage-crashes.sh`.
 Human stop requests, mandates and business workflow decisions are

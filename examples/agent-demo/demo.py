@@ -30,9 +30,42 @@ def command(role, mode='client'):
             '--key', str(STATE / (role + '.pk8')), '--owner', OWNER]
 
 
+def load_prompts():
+    prompts = (ROOT / 'examples' / DEMO_NAME / 'agent-commands.md').read_text()
+    roles = ['operator', 'worker-1', 'worker-2']
+    for role in roles:
+        marker = '@MCP_' + role.upper().replace('-', '_') + '@'
+        if marker not in prompts:
+            raise ValueError(f'Missing prompt command: {marker}')
+        prompts = prompts.replace(marker, shlex.join(command(role, 'mcp')))
+
+    wrapper = ROOT / 'scripts' / (DEMO_NAME + '.sh')
+    for role in roles:
+        marker = '@CLI_' + role.upper().replace('-', '_') + '@'
+        prompts = prompts.replace(marker, shlex.join([str(wrapper), 'client', role]))
+    prompts = prompts.replace('@CLI_HUMAN@', shlex.join([str(wrapper), 'human']))
+
+    starts = {}
+    if VARIANT == '2':
+        parts = [prompts]
+        for name in [*roles, 'human']:
+            marker = f'<!-- role:{name} -->'
+            if prompts.count(marker) != 1 or marker not in parts[-1]:
+                raise ValueError(f'Missing, repeated or out-of-order role marker: {marker}')
+            parts[-1:] = parts[-1].split(marker, 1)
+        for role, part in zip(roles, parts[1:-1]):
+            if not part.strip():
+                raise ValueError(f'Empty prompt for {role}')
+            starts[role] = parts[0] + part
+    def render(text):
+        return text.replace('@ROOT@', str(ROOT)).replace('@STATE@', str(STATE))
+    return render(prompts), {name: render(part) for name, part in starts.items()}
+
+
 def setup():
     if STATE.exists():
         raise RuntimeError(f'{STATE} already exists; reuse with start. No files overwritten.')
+    prompts, starts = load_prompts()
     STATE.mkdir(parents=True, mode=0o700)
     cfg = json.loads((ROOT / 'config/scenarios/unix.json').read_text())
     cfg['service'] = {'id': OWNER, 'unix_socket': 'run/mynofy.sock',
@@ -75,20 +108,9 @@ def setup():
     subprocess.run([str(BIN), 'content-init', '--config', str(STATE / 'config.yaml')], check=True)
     (STATE / 'work').mkdir()
     (STATE / 'agent-state').mkdir()
-    template = 'agent-demo' if VARIANT == '1' else 'agent-demo-2'
-    prompts = (ROOT / 'examples' / template / 'agent-commands.md').read_text()
-    prompts = prompts.replace('@ROOT@', str(ROOT)).replace('@STATE@', str(STATE))
-    for role in ['operator', 'worker-1', 'worker-2']:
-        prompts = prompts.replace('@MCP_' + role.upper().replace('-', '_') + '@',
-                                  shlex.join(command(role, 'mcp')))
     (STATE / 'AGENT-COMMANDS.md').write_text(prompts)
-    if VARIANT == '2':
-        common, sections = prompts.split('## Operator – vollständiger Rollenstart', 1)
-        operator, sections = sections.split('## Worker 1 – vollständiger Rollenstart', 1)
-        worker1, sections = sections.split('## Worker 2 – vollständiger Rollenstart', 1)
-        worker2, _ = sections.split('## Mensch – Auftrag und Bestätigung', 1)
-        for name, section in [('operator', operator), ('worker-1', worker1), ('worker-2', worker2)]:
-            (STATE / (name + '-START.md')).write_text(common + '\n## Deine Rolle\n' + section)
+    for name, section in starts.items():
+        (STATE / (name + '-START.md')).write_text(section)
     print(f'Prepared: {STATE}\nAgent instructions: {STATE / "AGENT-COMMANDS.md"}')
     return clients
 

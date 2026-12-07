@@ -802,6 +802,169 @@ async fn managed_poll_commits_workflow_state_and_resumes_across_client_restarts(
     );
     assert_eq!(reset["observed_owner"]["boot_id"], info["boot_id"]);
     assert_eq!(reset["state"], json!({"ticket":"TASK-001"}));
+    let listed = m.request(5, "tools/list", json!({}), false).await;
+    let commit_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "mynofy_checkpoint_commit")
+        .unwrap();
+    assert_eq!(commit_tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(commit_tool["annotations"]["destructiveHint"], true);
+    let page = m
+        .tool(6, "mynofy_poll_next", json!({"topic":topic}), false)
+        .await;
+    let receipt = page["result"]["structuredContent"]["checkpoint_receipt"]
+        .as_str()
+        .unwrap();
+    let deleted = m
+        .tool(
+            7,
+            "mynofy_checkpoint_commit",
+            json!({"topic":topic,"receipt":receipt,"state":null}),
+            false,
+        )
+        .await;
+    assert_eq!(deleted["result"]["isError"], false, "{deleted}");
+    assert!(deleted["result"]["structuredContent"]["state"].is_null());
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(f.dir.join("checkpoint.json")).unwrap()).unwrap();
+    assert!(!file["state"].as_object().unwrap().contains_key(topic));
     m.finish().await;
     server.abort();
+}
+
+#[tokio::test]
+async fn mcp_checkpoint_fifo_is_rejected_without_waiting_for_a_writer() {
+    if support::under_unprivileged_identity(
+        "mcp_checkpoint_fifo_is_rejected_without_waiting_for_a_writer",
+    ) {
+        return;
+    }
+    let f = fixture();
+    let fifo = f.dir.join("checkpoint.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mynofy"))
+        .args(["mcp", "--socket"])
+        .arg(&f.socket)
+        .arg("--key")
+        .arg(&f.key)
+        .args(["--owner", "local", "--checkpoint"])
+        .arg(&fifo)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("FIFO must be rejected without a writer")
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("private regular files"));
+}
+
+#[tokio::test]
+async fn managed_poll_defers_offline_then_rebinds_before_using_the_cursor() {
+    if support::under_unprivileged_identity(
+        "managed_poll_defers_offline_then_rebinds_before_using_the_cursor",
+    ) {
+        return;
+    }
+    let f = fixture();
+    let start_owner = || {
+        let bound = transport::bind_unix(&f.socket).unwrap();
+        let cfg = f.config.clone();
+        tokio::spawn(async move { support::run_unix_fixture(bound, cfg).await })
+    };
+    let owner = start_owner();
+    let topic = "local/events";
+    let args = json!({"topic":topic,"limit":1,"interval_ms":2500});
+    let mut m = Mcp::start_with_checkpoint(&f, true);
+    m.initialize().await;
+    for id in [2, 3] {
+        let publish = m
+            .tool(
+                id,
+                "mynofy_publish",
+                json!({"topic":topic,"payload":"old"}),
+                false,
+            )
+            .await;
+        assert_eq!(publish["result"]["isError"], false, "{publish}");
+    }
+    let first = m.tool(4, "mynofy_poll_next", args.clone(), false).await;
+    let data = &first["result"]["structuredContent"];
+    assert_eq!(data["response"]["has_more"], true, "{first}");
+    let old_boot = data["boot_id"].clone();
+    let cursor = data["response"]["next_cursor"].clone();
+    let saved = m
+        .tool(
+            5,
+            "mynofy_checkpoint_commit",
+            json!({"topic":topic,"receipt":data["checkpoint_receipt"]}),
+            false,
+        )
+        .await;
+    assert_eq!(saved["result"]["structuredContent"]["cursor"], cursor);
+    let last = m.tool(6, "mynofy_poll_next", args.clone(), false).await;
+    assert_eq!(
+        last["result"]["structuredContent"]["response"]["has_more"],
+        false
+    );
+
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+    let lost = m
+        .tool(7, "mynofy_poll", json!({"topic":topic}), false)
+        .await;
+    assert_eq!(
+        lost["result"]["structuredContent"]["code"],
+        "transport_error"
+    );
+    let deferred = m.tool(8, "mynofy_poll_next", args.clone(), false).await;
+    let waiting = &deferred["result"]["structuredContent"];
+    assert_eq!(waiting["type"], "poll_deferred", "{deferred}");
+    let delay = waiting["retry_after_ms"].as_u64().unwrap();
+    assert!((1..=2500).contains(&delay));
+
+    tokio::time::sleep(Duration::from_millis(delay)).await;
+    let due = m.tool(9, "mynofy_poll_next", args.clone(), false).await;
+    assert_eq!(
+        due["result"]["structuredContent"]["code"],
+        "connection_failed"
+    );
+
+    let owner = start_owner();
+    let mut publisher = Mcp::start(&f);
+    publisher.initialize().await;
+    let publish = publisher
+        .tool(
+            2,
+            "mynofy_publish",
+            json!({"topic":topic,"payload":"new boot"}),
+            false,
+        )
+        .await;
+    assert_eq!(publish["result"]["isError"], false, "{publish}");
+    publisher.finish().await;
+    let resumed = m.tool(10, "mynofy_poll_next", args, false).await;
+    let data = &resumed["result"]["structuredContent"];
+    assert_eq!(resumed["result"]["isError"], false, "{resumed}");
+    assert!(data["boot_id"].is_string());
+    assert_ne!(data["boot_id"], old_boot);
+    assert_eq!(
+        data["response"]["items"][0]["message"]["payload"],
+        "new boot"
+    );
+    assert_eq!(data["response"]["next_cursor"], cursor);
+    m.finish().await;
+    owner.abort();
 }

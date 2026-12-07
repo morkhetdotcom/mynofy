@@ -32,6 +32,8 @@ pub(super) struct Checkpoint {
     saved: Saved,
     current: ClientProgress,
     polls: BTreeMap<String, PollState>,
+    unsynced: Option<(String, String)>,
+    confirmed: bool,
 }
 
 pub(super) type Shared = Arc<Mutex<Checkpoint>>;
@@ -63,6 +65,8 @@ impl Checkpoint {
             current: saved.progress.clone(),
             saved,
             polls: BTreeMap::new(),
+            unsynced: None,
+            confirmed: false,
         })))
     }
 
@@ -77,8 +81,18 @@ impl Checkpoint {
 
     pub(super) fn status(&self, topic: &str, welcome: Option<&protocol::pb::AuthWelcome>) -> Value {
         let committed = &self.saved.progress;
+        let durability = if self.unsynced.is_some() {
+            "uncertain"
+        } else if self.confirmed {
+            "confirmed"
+        } else if committed.service_id.is_empty() {
+            "empty"
+        } else {
+            "observed"
+        };
         json!({
             "type":"checkpoint",
+            "durability":durability,
             "topic":topic,
             "cursor":self.current.cursors.get(topic),
             "state":self.saved.state.get(topic),
@@ -103,11 +117,29 @@ impl Checkpoint {
             .is_some_and(|page| page.receipt == receipt)
     }
 
+    pub(super) fn poll_wait(&self, topic: &str) -> Option<Value> {
+        if self.needs_sync() {
+            return Some(sync_uncertain());
+        }
+        let ready = self.polls.get(topic)?.ready_at?;
+        let now = Instant::now();
+        (ready > now).then(|| {
+            let retry_after_ms = (ready - now).as_millis() as u64 + 1;
+            tool_result(
+                json!({"type":"poll_deferred","topic":topic,"retry_after_ms":retry_after_ms}),
+                false,
+            )
+        })
+    }
+
     pub(super) fn begin(
         &mut self,
         topic: &str,
         interval: Duration,
     ) -> Result<Option<String>, Value> {
+        if let Some(response) = self.poll_wait(topic) {
+            return Err(response);
+        }
         if !self.polls.contains_key(topic) && self.polls.len() >= MAX_TOPICS {
             let now = Instant::now();
             self.polls
@@ -120,17 +152,7 @@ impl Checkpoint {
             return Err(tool_result(json!({"code":"checkpoint_topic_limit"}), true));
         }
         let poll = self.polls.entry(topic.into()).or_default();
-        let now = Instant::now();
-        if let Some(ready) = poll.ready_at
-            && ready > now
-        {
-            let retry_after_ms = (ready - now).as_millis() as u64 + 1;
-            return Err(tool_result(
-                json!({"type":"poll_deferred","topic":topic,"retry_after_ms":retry_after_ms}),
-                false,
-            ));
-        }
-        poll.ready_at = Some(now + interval);
+        poll.ready_at = Some(Instant::now() + interval);
         Ok(self.current.cursors.get(topic).cloned())
     }
 
@@ -159,6 +181,10 @@ impl Checkpoint {
         Ok(receipt)
     }
 
+    pub(super) fn needs_sync(&self) -> bool {
+        self.unsynced.is_some()
+    }
+
     pub(super) fn commit(
         &mut self,
         topic: &str,
@@ -166,6 +192,28 @@ impl Checkpoint {
         state: Option<&Value>,
         welcome: Option<&protocol::pb::AuthWelcome>,
     ) -> Value {
+        self.commit_with_sync(topic, receipt, state, welcome, ProgressFile::sync_parent)
+    }
+
+    pub(super) fn commit_with_sync(
+        &mut self,
+        topic: &str,
+        receipt: &str,
+        state: Option<&Value>,
+        welcome: Option<&protocol::pb::AuthWelcome>,
+        sync_parent: impl FnOnce(&ProgressFile) -> Result<(), BoxError>,
+    ) -> Value {
+        if let Some((pending_topic, pending_receipt)) = &self.unsynced {
+            if pending_topic != topic
+                || pending_receipt != receipt
+                || sync_parent(&self.file).is_err()
+            {
+                return sync_uncertain();
+            }
+            self.unsynced = None;
+            self.confirmed = true;
+            return tool_result(self.status(topic, welcome), false);
+        }
         let Some(poll) = self.polls.get_mut(topic) else {
             return stale_receipt();
         };
@@ -210,20 +258,38 @@ impl Checkpoint {
                 true,
             );
         }
-        if self.file.save_encoded(&bytes).is_err() {
+        let Ok(sync) = self.file.publish(&bytes, sync_parent) else {
             return tool_result(
-                json!({"code":"checkpoint_write_failed","message":"Checkpoint durability could not be confirmed; retry the same receipt or inspect the file after restarting."}),
+                json!({
+                    "code":"checkpoint_write_failed",
+                    "message":"The checkpoint was not replaced; retry the same receipt."
+                }),
                 true,
             );
-        }
+        };
         if page.has_more {
             poll.ready_at = None;
         }
         poll.pending = None;
         self.current = next.progress.clone();
         self.saved = next;
+        self.confirmed = sync.is_ok();
+        if sync.is_err() {
+            self.unsynced = Some((topic.into(), receipt.into()));
+            return sync_uncertain();
+        }
         tool_result(self.status(topic, welcome), false)
     }
+}
+
+fn sync_uncertain() -> Value {
+    tool_result(
+        json!({
+            "code":"checkpoint_sync_uncertain",
+            "message":"The replacement is visible but directory durability is uncertain. Retry the receipt that published it to synchronize the directory."
+        }),
+        true,
+    )
 }
 
 fn valid_topic(topic: &str) -> bool {
@@ -261,6 +327,106 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn published_checkpoint_reports_uncertainty_until_directory_sync_succeeds() {
+        for retry in [true, false] {
+            let dir = Directory::new();
+            let path = dir.0.join("state");
+            let shared = Checkpoint::open(&path, "owner", "client").unwrap();
+            let mut checkpoint = shared.try_lock().unwrap();
+            let welcome = protocol::pb::AuthWelcome {
+                service_id: "owner".into(),
+                client_id: "client".into(),
+                restart_counter: Some(1),
+                ..Default::default()
+            };
+            checkpoint.bind(&welcome).unwrap();
+            let interval = Duration::from_secs(30);
+            let topic = "work";
+            checkpoint.begin(topic, interval).unwrap();
+            let first = checkpoint
+                .page(topic, &json!({"next_cursor":"00000001","has_more":true}))
+                .unwrap();
+            let before = checkpoint.commit(topic, &first, Some(&json!({"step":1})), None);
+            assert_eq!(before["structuredContent"]["durability"], "confirmed");
+
+            checkpoint.begin(topic, interval).unwrap();
+            let receipt = checkpoint
+                .page(topic, &json!({"next_cursor":"00000002"}))
+                .unwrap();
+            let next = json!({"step":2});
+            let result = checkpoint.commit_with_sync(topic, &receipt, Some(&next), None, |_| {
+                Err(std::io::Error::other("injected directory sync failure").into())
+            });
+            assert_eq!(
+                result["structuredContent"]["code"],
+                "checkpoint_sync_uncertain"
+            );
+            let status = checkpoint.status(topic, None);
+            assert_eq!(status["durability"], "uncertain");
+            assert_eq!(status["committed_cursor"], "00000002");
+            assert_eq!(status["state"], next);
+            assert!(checkpoint.begin("other", interval).is_err());
+            if retry {
+                let resolved = checkpoint.commit(topic, &receipt, Some(&next), None);
+                assert_eq!(resolved["structuredContent"]["durability"], "confirmed");
+                assert_eq!(
+                    resolved["structuredContent"]["committed_cursor"],
+                    "00000002"
+                );
+            }
+            drop(checkpoint);
+            drop(shared);
+
+            let reopened = Checkpoint::open(&path, "owner", "client").unwrap();
+            let status = reopened.try_lock().unwrap().status(topic, None);
+            assert_eq!(status["durability"], "observed");
+            assert_eq!(status["committed_cursor"], "00000002");
+            assert_eq!(status["state"], next);
+        }
+    }
+
+    #[test]
+    fn interruption_after_replace_reopens_the_visible_checkpoint() {
+        const CHILD_PATH: &str = "MYNOFY_TEST_CHECKPOINT_INTERRUPT_PATH";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let shared = Checkpoint::open(Path::new(&path), "owner", "client").unwrap();
+            let mut checkpoint = shared.try_lock().unwrap();
+            let welcome = protocol::pb::AuthWelcome {
+                service_id: "owner".into(),
+                client_id: "client".into(),
+                restart_counter: Some(1),
+                ..Default::default()
+            };
+            checkpoint.bind(&welcome).unwrap();
+            checkpoint.begin("work", Duration::from_secs(30)).unwrap();
+            let receipt = checkpoint
+                .page("work", &json!({"next_cursor":"00000001"}))
+                .unwrap();
+            checkpoint.commit_with_sync("work", &receipt, Some(&json!({"step":1})), None, |_| {
+                std::process::exit(83)
+            });
+            panic!("did not reach post-replacement interruption");
+        }
+
+        let dir = Directory::new();
+        let path = dir.0.join("state");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp::checkpoint::tests::interruption_after_replace_reopens_the_visible_checkpoint",
+            ])
+            .env(CHILD_PATH, &path)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(83));
+        let reopened = Checkpoint::open(&path, "owner", "client").unwrap();
+        let status = reopened.try_lock().unwrap().status("work", None);
+        assert_eq!(status["durability"], "observed");
+        assert_eq!(status["committed_cursor"], "00000001");
+        assert_eq!(status["state"], json!({"step":1}));
     }
 
     #[test]
