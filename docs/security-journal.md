@@ -81,7 +81,7 @@ Local format v1 is independent of the message wire protocol and RAM record layou
 
 Each frame has an 80-byte header containing `MNS1` (4 bytes), payload length (u32 LE), sequence (u64 LE), a SHA-256 digest of those first 16 bytes, and a SHA-256 digest of the payload. A versioned JSON payload follows. The header digest validates the length before allocation or acceptance of an incomplete payload. Checksums detect corruption. File permissions restrict writes to the store.
 
-Journal payloads are limited to 16 KiB and snapshot payloads to 32 MiB. Serialization stops at the limit. A snapshot records the owner, sequence and resulting security state. Journal payloads include `version: 1`, the owner ID and a security change.
+Journal payloads are limited to 16 KiB, with up to 32 KiB for a client record containing ML-DSA-65 keys. Snapshot payloads are limited to 32 MiB. Serialization stops at the limit. A snapshot records the owner, sequence and resulting security state. Journal payloads include `version: 1`, the owner ID and a security change.
 
 On startup, the service validates the snapshot and replays the journal in order. New records must continue the sequence without gaps. Recovery recognizes an incomplete final frame and can discard it after validating the accepted prefix. A complete frame with a bad digest, unsupported version or wrong sequence causes startup to fail. So do a missing initialized store, a corrupt snapshot or an owner mismatch. Records already covered by the snapshot are validated and skipped during replay.
 
@@ -108,12 +108,23 @@ Older snapshots without `transient_topics` can be loaded. Versions that predate 
 
 ## Oversized-record admission
 
-The concrete owner/change envelope is serialized through the same bounded 16-KiB record encoder before it can enter the write queue. A runtime peer update submits this validated change before replacing its RAM policy. An admin request that fits the 16-KiB input limit can therefore still return `security_record_too_large`; input and journal envelopes have different overhead. That rejection consumes no sequence or queue entry and does not block subsequent valid security changes. Filesystem failures retain asynchronous retry behavior.
+Admission and replay apply the same encoded record limits. Client records
+containing an ML-DSA-65 credential may use up to 32 KiB. All other journal
+records are limited to 16 KiB. The Admin API separately limits each request to
+16 KiB. A valid Admin request can still return `security_record_too_large` if
+the resulting owner/change envelope exceeds its own limit. The rejection
+consumes no sequence or queue entry and leaves RAM policy intact.
 
 ## Total-state admission
 
+The encoded security snapshot has its own 32 MiB budget. Capacity depends on
+key sizes and ACLs as well as the limits of 10,000 identities and eight keys
+per identity. Eight ML-DSA-65 keys require 20,832 bytes of Base64 public keys
+per identity before JSON metadata and rules, so a registry filled to both
+count limits would exceed the snapshot budget.
+
 `security_snapshot_too_large` rejects a mutation before RAM changes when the
-resulting security state would exceed its recoverable snapshot budget. Accounting includes queued changes and reserves space for the owner/envelope and counter growth; deletions release capacity. Individual records retain their separate 16-KiB check. Normal disk I/O remains asynchronous. See the [storage and restart guide](restart-and-storage.md).
+resulting security state would exceed its recoverable snapshot budget. Accounting includes queued changes and reserves space for the owner/envelope and counter growth; deletions release capacity. Individual records retain their separate per-record check. Normal disk I/O remains asynchronous. See the [storage and restart guide](restart-and-storage.md).
 
 
 ### Recovery floor and planned shutdown

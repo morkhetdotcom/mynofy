@@ -48,7 +48,7 @@ pub async fn connect_unix_via_info(
 }
 async fn open_unix(path: &Path) -> Result<WebSocketStream<UnixStream>, BoxError> {
     let input = path.to_owned();
-    let (path, metadata) = tokio::task::spawn_blocking(move || {
+    let (path, metadata) = run_blocking_io(move || {
         let path = socket_path(&input)?;
         let metadata = std::fs::symlink_metadata(&path)?;
         if !metadata.file_type().is_socket() || metadata.mode() & 0o077 != 0 {
@@ -64,8 +64,7 @@ async fn open_unix(path: &Path) -> Result<WebSocketStream<UnixStream>, BoxError>
         return Err("Unix socket server UID does not match the socket owner".into());
     }
     let checked_path = path.clone();
-    let after =
-        tokio::task::spawn_blocking(move || std::fs::symlink_metadata(checked_path)).await??;
+    let after = run_blocking_io(move || std::fs::symlink_metadata(checked_path)).await??;
     if after.dev() != metadata.dev() || after.ino() != metadata.ino() {
         return Err("Unix socket changed during connection".into());
     }

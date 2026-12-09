@@ -2,13 +2,16 @@
 package mynofy
 
 import (
+	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -27,6 +30,8 @@ import (
 
 var ErrBusy = errors.New("one operation per client; operation not queued")
 var ErrClosed = errors.New("client closed")
+
+const maxCAFileBytes = 1024 * 1024
 
 type BrokerError struct {
 	Code, Detail string
@@ -62,9 +67,10 @@ type Client struct {
 	sequence     uint64
 }
 
-// Dial opens exactly one configured transport. No proxy environment, redirect or insecure TLS fallback.
+// Dial opens the configured transport and authenticates with the owner.
+// Local file operations and individual certificate decodes are synchronous.
 func Dial(ctx context.Context, cfg Config) (*Client, error) {
-	if !validName(cfg.Owner) || cfg.Key == nil || len(cfg.Key.private) != ed25519.PrivateKeySize || (cfg.URL == "") == (cfg.Socket == "") || cfg.Timeout < 0 {
+	if !validName(cfg.Owner) || !cfg.Key.valid() || (cfg.URL == "") == (cfg.Socket == "") || cfg.Timeout < 0 {
 		return nil, errors.New("invalid connection configuration")
 	}
 	if cfg.Timeout == 0 {
@@ -72,6 +78,9 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	transport := &http.Transport{Proxy: nil}
 	uri := cfg.URL
 	if cfg.Socket != "" {
@@ -117,15 +126,13 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		}
 		config := &tls.Config{MinVersion: tls.VersionTLS13}
 		if cfg.CAFile != "" {
-			data, err := os.ReadFile(cfg.CAFile)
+			data, err := readCAFile(cfg.CAFile)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("load CA file %q: %w", cfg.CAFile, err)
 			}
-			roots := x509.NewCertPool()
-			if !roots.AppendCertsFromPEM(data) {
-				return nil, errors.New("invalid CA file")
+			if err := configureRoots(ctx, config, data); err != nil {
+				return nil, fmt.Errorf("load CA file %q: %w", cfg.CAFile, err)
 			}
-			config.RootCAs = roots
 		}
 		transport.TLSClientConfig = config
 	}
@@ -150,6 +157,116 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	return c, nil
 }
+func readCAFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("CA file must be a regular file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("CA file must be a regular file")
+	}
+	if info.Size() > maxCAFileBytes {
+		return nil, errors.New("CA file exceeds the 1 MiB limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxCAFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxCAFileBytes {
+		return nil, errors.New("CA file exceeds the 1 MiB limit")
+	}
+	return data, nil
+}
+
+func configureRoots(ctx context.Context, config *tls.Config, certificatePEM []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// pem.Decode searches for the next decodable block. Account for all
+	// certificate boundaries before selecting the TLS profile.
+	markers := [2][]byte{[]byte("-----BEGIN CERTIFICATE-----"), []byte("-----END CERTIFICATE-----")}
+	var boundaries [2]int
+	for line := range bytes.Lines(certificatePEM) {
+		line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
+		for i, marker := range markers {
+			if bytes.Contains(line, marker) {
+				if !bytes.Equal(line, marker) {
+					return errors.New("malformed CA certificate PEM boundary")
+				}
+				boundaries[i]++
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if boundaries[0] == 0 || boundaries[0] != boundaries[1] {
+		return errors.New("missing or malformed CA certificate PEM block")
+	}
+	roots := x509.NewCertPool()
+	total, pq := 0, 0
+	for block, rest := pem.Decode(certificatePEM); block != nil; block, rest = pem.Decode(rest) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if len(block.Headers) != 0 {
+			return errors.New("unexpected headers in CA certificate PEM block")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("invalid CA certificate: %w", err)
+		}
+		roots.AddCert(cert)
+		total++
+		if key, ok := cert.PublicKey.(*mldsa.PublicKey); ok && key.Parameters() == mldsa.MLDSA65() {
+			pq++
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if total != boundaries[0] {
+		return errors.New("malformed CA certificate PEM block")
+	}
+	if pq != 0 {
+		if pq != total {
+			return errors.New("post-quantum TLS requires an ML-DSA-65-only trust bundle")
+		}
+		config.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			for _, chain := range state.VerifiedChains {
+				valid := state.CurveID == tls.X25519MLKEM768 && len(chain) > 0
+				for i, cert := range chain {
+					key, ok := cert.PublicKey.(*mldsa.PublicKey)
+					valid = valid && ok && key.Parameters() == mldsa.MLDSA65() &&
+						(i == len(chain)-1 || cert.SignatureAlgorithm == x509.MLDSA65)
+				}
+				if valid {
+					return nil
+				}
+			}
+			return errors.New("TLS session did not meet the post-quantum profile")
+		}
+	}
+	config.RootCAs = roots
+	return nil
+}
+
 func (c *Client) Info() ConnectionInfo { return c.info }
 
 // Close aborts an active exchange too. Already accepted mutations are not rolled back.
@@ -172,7 +289,10 @@ func (c *Client) authenticate(ctx context.Context, expected string) error {
 	if err != nil {
 		return err
 	}
-	signature := ed25519.Sign(c.key.private, authBytes(nonce, c.key.PublicKey(), c.info.Owner))
+	signature, err := c.key.sign(authBytes(nonce, c.key.PublicKey(), c.info.Owner))
+	if err != nil {
+		return err
+	}
 	frame, err = c.roundtrip(ctx, "auth_proof", &pb.AuthProof{AuthId: challenge.RequestId, Signature: proto.String(b64(signature))}, "auth_welcome", false)
 	if err != nil {
 		return err

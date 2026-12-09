@@ -100,9 +100,9 @@ All calls need `--socket PATH`; the following examples use a shortened placehold
 
 `clients list` supports `--limit 1..100` (default 20) and `--after SLOT`. The response contains `items` and, if applicable, `next_after`. This administrative continuation index is not a client ID and is not a topic cursor; new requests for a service restart start without `--after`. `clients get` shows a maximum of 100 session IDs and total number and `sessions_truncated`.
 
-Public key files contain either the JSON result of `keygen` or the raw base64-encoded 32-byte
-public key. PEM/Zertifikate and private key files are not intended for this. `public_key` is
-read at JSON; an existing `algorithm` specification must be `ed25519`. The key commands accept
+Public key files contain either the JSON result of `keygen` or the Base64 encoding
+of a raw public key. If the JSON includes `algorithm`, use `ed25519` for a 32-byte
+public key and `ml-dsa-65` for a 1952-byte public key. The key commands accept
 `--valid-until RFC3339_UTC_Z`; without specification, the configured
 `rotation.key_validity_seconds` applies from owner time. `clients add` additionally supports
 `--name NAME` with a maximum of 256 UTF -8 bytes.

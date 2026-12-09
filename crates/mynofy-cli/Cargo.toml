@@ -32,3 +32,7 @@ nix.workspace = true
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies.rustix]
 workspace = true
 features = ["termios", "fs"]
+
+[dev-dependencies]
+der = { version = "0.8", features = ["derive"] }
+x509-cert.workspace = true

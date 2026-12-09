@@ -21,7 +21,7 @@ pub async fn connect_owner_info<S: AsyncRead + AsyncWrite + Unpin>(
         return Err("Invalid owner ID".into());
     }
     let name = ServerName::try_from(options.owner_certificate_identity.to_owned())?;
-    let owner_tls = client_tls(options.owner_ca)?;
+    let owner_tls = load_client_tls(options.owner_ca).await?;
     let start = json!({"version":1,"type":"client_tunnel","id":"owner","topic":options.topic,"owner_id":options.owner});
     timeout(
         Duration::from_secs(10),

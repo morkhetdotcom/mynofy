@@ -115,6 +115,9 @@ fn security_compaction() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct Service {
     pub id: String,
+    /// Require ML-DSA client credentials and the strict TLS profile on this service.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_post_quantum: bool,
     pub listen: Option<SocketAddr>,
     pub unix_socket: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -575,11 +578,7 @@ impl Config {
                 return fail("Invalid/duplicate client identity or key count");
             }
             for k in &c.keys {
-                if k.algorithm != "ed25519"
-                    || crypto::decode::<32>(&k.public_key).is_err()
-                    || protocol::parse_time(&k.valid_until).is_err()
-                    || !keys.insert(&k.public_key)
-                {
+                if read_public(k).is_err() || !keys.insert(&k.public_key) {
                     return fail("Invalid or duplicate public key");
                 }
             }
@@ -791,11 +790,12 @@ impl Config {
         acl
     }
 }
-pub fn read_public(key: &PublicKey) -> Result<([u8; 32], u64)> {
-    Ok((
-        crypto::decode(&key.public_key)?,
-        protocol::parse_time(&key.valid_until)?,
-    ))
+pub fn read_public(key: &PublicKey) -> Result<(crypto::CredentialPublic, u64)> {
+    let public = crypto::CredentialPublic::from_base64(&key.public_key)?;
+    if public.algorithm().name() != key.algorithm {
+        return Err(crate::protocol::ApiError::invalid());
+    }
+    Ok((public, protocol::parse_time(&key.valid_until)?))
 }
 
 #[cfg(test)]

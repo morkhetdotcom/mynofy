@@ -30,8 +30,18 @@ impl Drop for Peer {
         self.0.abort();
     }
 }
+fn test_runtime() -> Arc<IoRuntime> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match RUNTIME.acquire() {
+            Ok(runtime) => return runtime,
+            Err(error) if error.code == 2 && Instant::now() < deadline => thread::yield_now(),
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+}
 fn mock(behavior: Behavior, timeout: Duration) -> (Arc<Client>, mpsc::Receiver<pb::Frame>, Peer) {
-    let rt = runtime().unwrap();
+    let rt = test_runtime();
     let (c, mut s) = rt.block_on(async {
         let (a, b) = tokio::io::duplex(65536);
         let cfg = WebSocketConfig::default()
@@ -197,8 +207,103 @@ fn busy_and_concurrent_close_cancel_active_operation() {
     assert_eq!(publish(&c).0, 3);
 }
 #[test]
+fn first_connect_timeout_returns_early_and_shutdown_joins_the_worker() {
+    static REGISTRY: RuntimeRegistry = RuntimeRegistry::new();
+    let (release, wait_for_release) = mpsc::channel();
+    let (started, worker_started) = mpsc::channel();
+    let (finished, worker_finished) = mpsc::channel();
+    let (returned, call_returned) = mpsc::channel();
+    let caller = thread::spawn(move || {
+        let start = Instant::now();
+        let result = {
+            // An isolated cold runtime makes the attempt its only owner.
+            let rt = REGISTRY.acquire().unwrap();
+            rt.connect_before(start + Duration::from_millis(150), async {
+                let permit = REGISTRY.blocking_io.try_acquire().unwrap();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    started.send(()).unwrap();
+                    wait_for_release.recv().unwrap();
+                    finished.send(()).unwrap();
+                })
+                .await?;
+                Ok(())
+            })
+        };
+        returned
+            .send((result.unwrap_err(), start.elapsed()))
+            .unwrap();
+    });
+
+    let tolerance = Duration::from_secs(2);
+    let started = worker_started.recv_timeout(tolerance);
+    let returned = call_returned.recv_timeout(tolerance);
+    let retries = (0..10)
+        .map(|_| REGISTRY.acquire().err().map(|error| error.code))
+        .collect::<Vec<_>>();
+
+    let (shutdown_entered, wait_for_shutdown) = mpsc::channel();
+    let (shutdown_returned, shutdown_result) = mpsc::channel();
+    let shutdown = thread::spawn(move || {
+        shutdown_entered.send(()).unwrap();
+        shutdown_returned.send(REGISTRY.shutdown()).unwrap();
+    });
+    wait_for_shutdown.recv_timeout(tolerance).unwrap();
+    let early_shutdown = shutdown_result.recv_timeout(Duration::from_millis(100));
+
+    release.send(()).unwrap();
+    caller.join().unwrap();
+    shutdown.join().unwrap();
+    worker_finished.recv_timeout(tolerance).unwrap();
+    started.expect("blocking worker did not start");
+    let (error, elapsed) = returned.expect("connect waited for the blocking worker");
+    assert_eq!(error.code, 8);
+    assert!(!error.unknown);
+    assert!(elapsed < tolerance, "connect returned after {elapsed:?}");
+    assert_eq!(retries, vec![Some(2); 10]);
+    assert!(matches!(
+        early_shutdown,
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    shutdown_result.recv_timeout(tolerance).unwrap().unwrap();
+    let next = REGISTRY.acquire().unwrap();
+    assert_eq!(REGISTRY.shutdown().unwrap_err().code, 2);
+    drop(next);
+    REGISTRY.shutdown().unwrap();
+}
+#[test]
+fn live_runtime_rejects_connections_when_blocking_io_is_at_capacity() {
+    static REGISTRY: RuntimeRegistry = RuntimeRegistry::new();
+    let rt = REGISTRY.acquire().unwrap();
+    let permits = REGISTRY
+        .blocking_io
+        .try_acquire_many(MAX_BLOCKING_IO as u32)
+        .unwrap();
+    let key = client::crypto::generate_key().unwrap();
+    let result = rt.connect_before(
+        Instant::now() + Duration::from_secs(2),
+        client::connect_client_info(
+            "wss://localhost",
+            Path::new("missing-ca.pem"),
+            &key,
+            "local",
+            None,
+        ),
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.code, 2);
+    assert!(!error.unknown);
+    assert!(Arc::ptr_eq(&rt, &REGISTRY.acquire().unwrap()));
+    drop(permits);
+    let result = rt.connect_before(
+        Instant::now() + Duration::from_secs(2),
+        client::connect_client_info("wss://localhost", Path::new(""), &key, "local", None),
+    );
+    assert_eq!(result.unwrap_err().code, 4);
+}
+#[test]
 fn timeout_is_bounded_and_connection_is_closed() {
-    let elapsed = runtime().unwrap().block_on(async {
+    let elapsed = test_runtime().block_on(async {
         tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
             .await
             .unwrap_err()
@@ -280,6 +385,33 @@ fn invalid_ffi_inputs_and_key_lifetimes() {
     }
 }
 #[test]
+fn post_quantum_key_generation_and_pkcs8_roundtrip() {
+    let mut key = std::ptr::null_mut();
+    let mut imported = std::ptr::null_mut();
+    let mut error = abi::Error::default();
+    // SAFETY: valid output slots and handles, freed once below.
+    unsafe {
+        assert_eq!(
+            mynofy_key_generate_algorithm(c"unknown".as_ptr(), &mut key, &mut error),
+            1
+        );
+        assert!(key.is_null());
+        assert_eq!(
+            mynofy_key_generate_algorithm(c"ml-dsa-65".as_ptr(), &mut key, &mut error),
+            0
+        );
+        let der = mynofy_key_pkcs8(key);
+        assert_eq!(
+            mynofy_key_parse(der.data, der.len, &mut imported, &mut error),
+            0
+        );
+        assert_eq!((*key).token, (*imported).token);
+        assert_eq!(mynofy_key_public(imported).len, 1952);
+        mynofy_key_free(imported);
+        mynofy_key_free(key);
+    }
+}
+#[test]
 fn panic_is_contained_and_error_is_reinitialized() {
     let mut error = abi::Error::default();
     assert_eq!(boundary(&mut error, || panic!("injected test panic")), 6);
@@ -313,7 +445,7 @@ fn rotation_rejections_preserve_broker_fields_and_lost_commit_stays_unknown() {
             )
         });
         c.state.lock().unwrap().socket = Some(Socket::Memory(Box::new(socket)));
-        let public = c.key.public;
+        let token = c.key.public.token_id();
         let id = c.welcome.client_id.clone();
         let task = c.runtime.spawn(async move {
             for phase in ["start", "confirm", "commit"] {
@@ -330,7 +462,7 @@ fn rotation_rejections_preserve_broker_fields_and_lost_commit_stays_unknown() {
                     json!({"version":1,"type":"rotation_offer","request_id":request.request_id(),"rotation_id":"rotation","expires_at":"2030-01-01T00:00:00Z","new_valid_until":"2031-01-01T00:00:00Z"})
                 } else {
                     let until = protocol::parse_time("2031-01-01T00:00:00Z").unwrap();
-                    let aad = client::crypto::rotation_aad("local", &id, "rotation", &client::crypto::token_id(&public), until);
+                    let aad = client::crypto::rotation_aad("local", &id, "rotation", &token, until);
                     json!({"version":1,"type":"rotation_ready","request_id":request.request_id(),"rotation_id":"rotation","expires_at":"2030-01-01T00:00:00Z","new_valid_until":"2031-01-01T00:00:00Z","aad":client::crypto::encode(&aad),"nonce":client::crypto::encode(&[3;12]),"challenge":client::crypto::encode(&[4;32])})
                 };
                 peer.send(Message::Binary(pb::Frame::from_json(answer).unwrap().encode_to_vec().into())).await.unwrap();

@@ -54,10 +54,182 @@ pub fn initial_client_id(public: &[u8]) -> String {
     format!("client:{}", token_id(public))
 }
 pub fn valid_client_id(id: &str) -> bool {
-    id.strip_prefix("client:ed25519:")
-        .is_some_and(|s| decode::<32>(s).is_ok())
+    id.strip_prefix("client:")
+        .and_then(|token| token.split_once(':'))
+        .is_some_and(|(algorithm, digest)| {
+            algorithm.parse::<KeyAlgorithm>().is_ok() && decode::<32>(digest).is_ok()
+        })
 }
-pub fn auth_bytes(nonce: &[u8; 32], public: &[u8; 32], owner: &str) -> Vec<u8> {
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAlgorithm {
+    Ed25519,
+    MlDsa65,
+}
+
+const ML_DSA_PUBLIC_BYTES: usize = 1952;
+const ML_DSA_SIGNATURE_BYTES: usize = 3309;
+
+impl KeyAlgorithm {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::MlDsa65 => "ml-dsa-65",
+        }
+    }
+
+    pub fn generate(self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        match self {
+            Self::Ed25519 => generate_key().map(zeroize::Zeroizing::new),
+            Self::MlDsa65 => {
+                let key = signature::PqdsaKeyPair::generate(&signature::ML_DSA_65_SIGNING)
+                    .map_err(|_| ApiError::internal())?;
+                let der = key.to_pkcs8v1().map_err(|_| ApiError::internal())?;
+                Ok(zeroize::Zeroizing::new(der.as_ref().to_vec()))
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for KeyAlgorithm {
+    type Err = ApiError;
+
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "ed25519" => Ok(Self::Ed25519),
+            "ml-dsa-65" => Ok(Self::MlDsa65),
+            _ => Err(ApiError::invalid()),
+        }
+    }
+}
+
+/// A registered credential. The fixed, distinct public-key sizes also identify
+/// the algorithm in historical admin and rotation frames.
+#[derive(Clone)]
+pub enum CredentialPublic {
+    Ed25519([u8; 32]),
+    MlDsa65(Box<[u8; ML_DSA_PUBLIC_BYTES]>),
+}
+
+impl CredentialPublic {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        match bytes.len() {
+            32 => Ok(Self::Ed25519(
+                bytes.try_into().map_err(|_| ApiError::invalid())?,
+            )),
+            ML_DSA_PUBLIC_BYTES => Ok(Self::MlDsa65(
+                bytes
+                    .to_vec()
+                    .into_boxed_slice()
+                    .try_into()
+                    .map_err(|_| ApiError::invalid())?,
+            )),
+            _ => Err(ApiError::invalid()),
+        }
+    }
+
+    pub fn from_base64(text: &str) -> Result<Self> {
+        match text.len() {
+            44 => decode(text).map(Self::Ed25519),
+            n if n == ML_DSA_PUBLIC_BYTES.div_ceil(3) * 4 => {
+                let bytes = STANDARD.decode(text).map_err(|_| ApiError::invalid())?;
+                if STANDARD.encode(&bytes) != text || bytes.len() != ML_DSA_PUBLIC_BYTES {
+                    return Err(ApiError::invalid());
+                }
+                Self::from_bytes(&bytes)
+            }
+            _ => Err(ApiError::invalid()),
+        }
+    }
+
+    pub fn algorithm(&self) -> KeyAlgorithm {
+        match self {
+            Self::Ed25519(_) => KeyAlgorithm::Ed25519,
+            Self::MlDsa65(_) => KeyAlgorithm::MlDsa65,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Ed25519(bytes) => bytes,
+            Self::MlDsa65(bytes) => bytes.as_ref(),
+        }
+    }
+
+    pub fn token_id(&self) -> String {
+        format!(
+            "{}:{}",
+            self.algorithm().name(),
+            encode(&sha256(self.as_bytes()))
+        )
+    }
+
+    pub fn initial_client_id(&self) -> String {
+        format!("client:{}", self.token_id())
+    }
+
+    pub fn verify(&self, message: &[u8], signature: &str) -> Result<()> {
+        match self {
+            Self::Ed25519(public) => verify(
+                public,
+                message,
+                &decode(signature).map_err(|_| ApiError::unauthorized())?,
+            ),
+            Self::MlDsa65(public) => {
+                if signature.len() != ML_DSA_SIGNATURE_BYTES.div_ceil(3) * 4 {
+                    return Err(ApiError::unauthorized());
+                }
+                let bytes = STANDARD
+                    .decode(signature)
+                    .map_err(|_| ApiError::unauthorized())?;
+                if bytes.len() != ML_DSA_SIGNATURE_BYTES || STANDARD.encode(&bytes) != signature {
+                    return Err(ApiError::unauthorized());
+                }
+                signature::UnparsedPublicKey::new(&signature::ML_DSA_65, public.as_ref())
+                    .verify(message, &bytes)
+                    .map_err(|_| ApiError::unauthorized())
+            }
+        }
+    }
+}
+
+pub enum CredentialKey {
+    Ed25519(Ed25519KeyPair),
+    MlDsa65(signature::PqdsaKeyPair),
+}
+
+impl CredentialKey {
+    pub fn from_pkcs8(der: &[u8]) -> Result<Self> {
+        if let Ok(key) = Ed25519KeyPair::from_pkcs8(der) {
+            return Ok(Self::Ed25519(key));
+        }
+        signature::PqdsaKeyPair::from_pkcs8(&signature::ML_DSA_65_SIGNING, der)
+            .map(Self::MlDsa65)
+            .map_err(|_| ApiError::invalid())
+    }
+
+    pub fn public(&self) -> Result<CredentialPublic> {
+        match self {
+            Self::Ed25519(key) => CredentialPublic::from_bytes(key.public_key().as_ref()),
+            Self::MlDsa65(key) => CredentialPublic::from_bytes(key.public_key().as_ref()),
+        }
+    }
+
+    pub fn sign(&self, message: &[u8]) -> Result<String> {
+        match self {
+            Self::Ed25519(key) => Ok(encode(key.sign(message).as_ref())),
+            Self::MlDsa65(key) => {
+                let mut bytes = vec![0; ML_DSA_SIGNATURE_BYTES];
+                let written = key
+                    .sign(message, &mut bytes)
+                    .map_err(|_| ApiError::internal())?;
+                Ok(encode(&bytes[..written]))
+            }
+        }
+    }
+}
+
+pub fn auth_bytes(nonce: &[u8; 32], public: &[u8], owner: &str) -> Vec<u8> {
     let mut bytes = b"mynofy-client-auth-v1\0".to_vec();
     bytes.extend(nonce);
     bytes.extend(public);
@@ -123,29 +295,46 @@ pub fn decrypt_rotation(
     aad: &[u8],
     encrypted: &str,
 ) -> Result<[u8; 32]> {
+    decrypt_credential_rotation(secret, nonce, aad, encrypted)?
+        .as_bytes()
+        .try_into()
+        .map_err(|_| ApiError::invalid())
+}
+
+pub fn decrypt_credential_rotation(
+    secret: &[u8; 32],
+    nonce: [u8; 12],
+    aad: &[u8],
+    encrypted: &str,
+) -> Result<CredentialPublic> {
+    const TAG_BYTES: usize = 16;
+    const LEGACY: usize = 32 + TAG_BYTES;
+    const PQ: usize = ML_DSA_PUBLIC_BYTES + TAG_BYTES;
+    if encrypted.len() != LEGACY.div_ceil(3) * 4 && encrypted.len() != PQ.div_ceil(3) * 4 {
+        return Err(ApiError::invalid());
+    }
     let mut bytes = STANDARD
         .decode(encrypted)
         .map_err(|_| ApiError::invalid())?;
-    if bytes.len() != 48 || STANDARD.encode(&bytes) != encrypted {
+    if !matches!(bytes.len(), LEGACY | PQ) || STANDARD.encode(&bytes) != encrypted {
         return Err(ApiError::invalid());
     }
     let key =
         aead::UnboundKey::new(&aead::AES_256_GCM, secret).map_err(|_| ApiError::internal())?;
-    let key = aead::LessSafeKey::new(key);
-    key.open_in_place(
-        aead::Nonce::assume_unique_for_key(nonce),
-        aead::Aad::from(aad),
-        &mut bytes,
-    )
-    .map_err(|_| ApiError::unauthorized())?
-    .try_into()
-    .map_err(|_| ApiError::invalid())
+    let plaintext = aead::LessSafeKey::new(key)
+        .open_in_place(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(aad),
+            &mut bytes,
+        )
+        .map_err(|_| ApiError::unauthorized())?;
+    CredentialPublic::from_bytes(plaintext)
 }
 pub fn encrypt_rotation(
     secret: &[u8; 32],
     nonce: [u8; 12],
     aad: &[u8],
-    public: &[u8; 32],
+    public: &[u8],
 ) -> Result<String> {
     let key =
         aead::UnboundKey::new(&aead::AES_256_GCM, secret).map_err(|_| ApiError::internal())?;
@@ -164,7 +353,7 @@ pub fn rotation_aad(owner: &str, client: &str, rid: &str, old: &str, until: u64)
     // Length-delimited JSON tuple: clients construct it independently, never sign arbitrary server bytes.
     serde_json::to_vec(&("mynofy-rotation-v1", owner, client, rid, old, until)).unwrap_or_default()
 }
-pub fn rotation_proof_bytes(aad: &[u8], public: &[u8; 32], challenge: &[u8; 32]) -> Vec<u8> {
+pub fn rotation_proof_bytes(aad: &[u8], public: &[u8], challenge: &[u8; 32]) -> Vec<u8> {
     let mut b = b"mynofy-rotation-proof-v1\0".to_vec();
     b.extend(aad);
     b.extend(public);

@@ -11,6 +11,16 @@ use std::{
 
 const HEADER: usize = 80;
 const MAX_RECORD: usize = 16 * 1024;
+const MAX_PQ_RECORD: usize = 32 * 1024;
+
+fn record_limit(change: &Change) -> usize {
+    if matches!(change, Change::Client { value } if value.keys.iter().any(|key| key.algorithm == "ml-dsa-65"))
+    {
+        MAX_PQ_RECORD
+    } else {
+        MAX_RECORD
+    }
+}
 pub(super) const MAX_SNAPSHOT: usize = 32 * 1024 * 1024;
 const COMPACT_BYTES: u64 = 8 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"MNS1";
@@ -134,7 +144,7 @@ pub(super) fn validate_change(owner: &str, change: &Change) -> io::Result<()> {
             owner,
             change,
         },
-        MAX_RECORD,
+        record_limit(change),
     )
     .map(|_| ())
 }
@@ -398,11 +408,16 @@ impl Store {
         let mut offset = 0;
         let mut previous = None;
         let torn = loop {
-            match read_frame(&mut self.journal, MAX_RECORD)? {
+            match read_frame(&mut self.journal, MAX_PQ_RECORD)? {
                 Frame::End => break false,
                 Frame::Torn => break true,
                 Frame::Complete(sequence, payload) => {
                     let record: Record<Change> = serde_json::from_slice(&payload)?;
+                    if payload.len() > record_limit(&record.change) {
+                        return Err(
+                            "Security journal record exceeds its operation's size limit".into()
+                        );
+                    }
                     if record.version != 1
                         || record.owner != self.owner
                         || sequence == 0
@@ -525,7 +540,11 @@ impl Store {
                         owner: self.owner.as_str(),
                         change: &entry.change,
                     };
-                    encoded.extend(encode(entry.sequence, &record, MAX_RECORD)?);
+                    encoded.extend(encode(
+                        entry.sequence,
+                        &record,
+                        record_limit(&entry.change),
+                    )?);
                 }
                 self.append(&pending, &encoded)?;
                 {
@@ -678,6 +697,48 @@ mod tests {
         file.write_all(bytes).unwrap();
         file.sync_all().unwrap();
     }
+    #[test]
+    fn replays_a_client_record_with_eight_post_quantum_credentials() {
+        let directory = Directory::new();
+        initialized(&directory);
+        let algorithm = crypto::KeyAlgorithm::MlDsa65;
+        let keys = (0..8)
+            .map(|_| {
+                let der = algorithm.generate().unwrap();
+                let key = crypto::CredentialKey::from_pkcs8(&der).unwrap();
+                crate::config::PublicKey {
+                    algorithm: algorithm.name().into(),
+                    public_key: crypto::encode(key.public().unwrap().as_bytes()),
+                    valid_until: "2035-01-01T00:00:00Z".into(),
+                }
+            })
+            .collect();
+        let change = Change::Client {
+            value: Client {
+                client_id: "test-client".into(),
+                display_name: None,
+                disabled: false,
+                keys,
+            },
+        };
+        validate_change("owner", &change).unwrap();
+        let bytes = encode(
+            1,
+            &Record {
+                version: 1,
+                owner: "owner",
+                change: &change,
+            },
+            record_limit(&change),
+        )
+        .unwrap();
+        assert!(bytes.len() - HEADER > MAX_RECORD);
+        write_journal(&directory, &bytes);
+        let reopened = directory.store();
+        assert_eq!(reopened.sequence, 1);
+        assert_eq!(reopened.state.clients["test-client"].keys.len(), 8);
+    }
+
     #[test]
     fn recovery_floor_rejection_preserves_torn_journal() {
         let directory = Directory::new();

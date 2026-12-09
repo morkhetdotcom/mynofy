@@ -223,12 +223,22 @@ mynofy_get_catalog() {
     _mynofy_request get_catalog catalog ",\"name\":$(_mynofy_quote "$name"),\"catalog_version\":$version"
 }
 mynofy_keygen() {
-    [[ $# == 1 && -n $1 ]] || { _mynofy_usage 'keygen NEW_KEY_FILE'; return 64; }
-    _mynofy_execute keygen '' '' '' --out "$1"
+    [[ $# -ge 1 && $# -le 2 && -n $1 ]] || { _mynofy_usage 'keygen NEW_KEY_FILE [ed25519|ml-dsa-65]'; return 64; }
+    local -a args=(--out "$1")
+    if [[ $# == 2 ]]; then
+        [[ $2 == ed25519 || $2 == ml-dsa-65 ]] || { _mynofy_usage 'invalid key algorithm'; return 64; }
+        args+=(--algorithm "$2")
+    fi
+    _mynofy_execute keygen '' '' '' "${args[@]}"
 }
 mynofy_rotate() {
-    [[ $# == 1 && -n $1 ]] || { _mynofy_usage 'rotate NEW_KEY_FILE (must not exist)'; return 64; }
-    _mynofy_execute rotate rotation-commit rotation_complete '' --new-key "$1"
+    [[ $# -ge 1 && $# -le 2 && -n $1 ]] || { _mynofy_usage 'rotate NEW_KEY_FILE [ed25519|ml-dsa-65]'; return 64; }
+    local -a args=(--new-key "$1")
+    if [[ $# == 2 ]]; then
+        [[ $2 == ed25519 || $2 == ml-dsa-65 ]] || { _mynofy_usage 'invalid key algorithm'; return 64; }
+        args+=(--algorithm "$2")
+    fi
+    _mynofy_execute rotate rotation-commit rotation_complete '' "${args[@]}"
 }
 mynofy_session() (
     [[ $# == 0 ]] || { _mynofy_usage 'session < requests.jsonl'; return 64; }

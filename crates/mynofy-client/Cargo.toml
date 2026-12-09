@@ -8,7 +8,7 @@ description = "Reusable authenticated mynofy client for WSS and Unix sockets"
 
 [dependencies]
 prost.workspace = true
-mynofy-protocol = { workspace = true, features = ["crypto", "transport"] }
+mynofy-protocol = { workspace = true, features = ["crypto", "tls", "transport"] }
 serde_json.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "process", "sync", "macros"] }

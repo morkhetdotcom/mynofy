@@ -6,9 +6,12 @@ import json
 import os
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 from google.protobuf import json_format
 from websockets.asyncio.server import serve
@@ -91,35 +94,78 @@ class Vectors(unittest.TestCase):
             Key(v2 + b'\0')
 
 
+def write_pq_certificates(directory):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+    root_key = MLDSA65PrivateKey.generate()
+    leaf_key = MLDSA65PrivateKey.generate()
+    ca = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, 'mynofy test CA')])
+    owner = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, 'localhost')])
+    now = datetime.now(timezone.utc)
+
+    def certificate(subject, key, is_ca):
+        public = key.public_key()
+        builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(ca)
+                   .public_key(public).serial_number(x509.random_serial_number())
+                   .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(days=1))
+                   .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
+                   .add_extension(x509.KeyUsage(not is_ca, False, False, False, False,
+                                               is_ca, is_ca, False, False), critical=True)
+                   .add_extension(x509.SubjectKeyIdentifier.from_public_key(public), critical=False)
+                   .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(root_key.public_key()),
+                                  critical=False))
+        if not is_ca:
+            builder = (builder.add_extension(x509.SubjectAlternativeName([x509.DNSName('localhost')]),
+                                             critical=False)
+                       .add_extension(x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.SERVER_AUTH]),
+                                      critical=False))
+        return builder.sign(root_key, algorithm=None).public_bytes(serialization.Encoding.PEM)
+
+    (directory / 'ca.pem').write_bytes(certificate(ca, root_key, True))
+    (directory / 's.pem').write_bytes(certificate(owner, leaf_key, False))
+    (directory / 's.key').write_bytes(leaf_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+
+
 class Fixture:
     def __init__(self, mode):
         self.temp = tempfile.TemporaryDirectory(prefix='mn-py-')
         self.dir = Path(self.temp.name)
-        self.mode = mode
+        self.mode = 'wss' if mode == 'pq-wss' else mode
         self.proc = None
         # Read a real Rust-created key, not only Python-created key formats.
-        result = json.loads(subprocess.check_output([str(BIN), 'keygen', '--out', str(self.dir / 'rust.pk8')]))
+        algorithm = 'ml-dsa-65' if mode == 'pq-wss' else 'ed25519'
+        result = json.loads(subprocess.check_output(
+            [str(BIN), 'keygen', '--out', str(self.dir / 'rust.pk8'), '--algorithm', algorithm]))
         self.key = Key((self.dir / 'rust.pk8').read_bytes())
         assert self.key.client_id == result['client_id']
-        self.other = Key.generate()
+        self.other = Key.generate(algorithm=algorithm)
         cfg = json.loads((ROOT / 'config/scenarios/unix.json').read_text())
         self.socket = self.dir / 'm.sock'
         cfg['service'] = {'id': 'local', 'unix_socket': str(self.socket)}
-        if mode == 'wss':
-            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt',
-                            'ec_paramgen_curve:P-256', '-nodes', '-days', '1',
-                            '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
-                            '-keyout', str(self.dir / 's.key'), '-out', str(self.dir / 'ca.pem')],
-                           check=True, capture_output=True)
+        if self.mode == 'wss':
+            if mode == 'pq-wss':
+                write_pq_certificates(self.dir)
+                certificate = 's.pem'
+            else:
+                subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt',
+                                'ec_paramgen_curve:P-256', '-nodes', '-days', '1',
+                                '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
+                                '-keyout', str(self.dir / 's.key'), '-out', str(self.dir / 'ca.pem')],
+                               check=True, capture_output=True)
+                certificate = 'ca.pem'
             with socket.socket() as probe:
                 probe.bind(('127.0.0.1', 0)); port = probe.getsockname()[1]
             self.port = port
             self.url = f'wss://localhost:{port}'
             cfg['service'] = {'id': 'local', 'listen': f'127.0.0.1:{port}',
-                              'tls': {'certificate_file': str(self.dir / 'ca.pem'),
+                              'require_post_quantum': mode == 'pq-wss',
+                              'tls': {'certificate_file': str(self.dir / certificate),
                                       'private_key_file': str(self.dir / 's.key')}}
         cfg['clients'] = [dict(client_id=key.client_id,
-                               keys=[dict(algorithm='ed25519', public_key=b64(key.public_key),
+                               keys=[dict(algorithm=key.algorithm, public_key=b64(key.public_key),
                                           valid_until='2035-01-01T00:00:00Z')])
                           for key in [self.key, self.other]]
         cfg['topics'][0]['acl'] = [dict(client_id=self.key.client_id,
@@ -310,6 +356,65 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             stdout, stderr = await proc.communicate(b'{"version":1,"type":"get_catalog","id":"rust","name":"mynofy","catalog_version":1}\n')
             self.assertEqual(proc.returncode, 0, stderr.decode())
             self.assertEqual(json.loads(stdout)['type'], 'catalog')
+
+    async def test_post_quantum_key_rotation_preserves_identity_and_ownership(self):
+        async with service('unix') as f:
+            original = f.key.client_id
+            key = Key.generate(algorithm='ml-dsa-65')
+            async with await f.connect() as client:
+                published = await client.publish('local/events', b'before migration')
+                migrated = await client.rotate(key)
+                self.assertEqual(migrated.client_id, original)
+                self.assertEqual(migrated.token_id, key.token_id)
+            async with await f.connect(Key(key.private_bytes()), client_id=original) as client:
+                message = await client.get_message(published.message_id)
+                self.assertEqual(message.message.payload.data, b'before migration')
+                self.assertEqual(message.message.producer_id, original)
+                with self.assertRaises(ValueError):
+                    await client.rotate(f.key)
+
+    async def test_wss_prepares_ca_on_a_worker(self):
+        from mynofy.client import _wss_context
+        loop_thread = threading.get_ident()
+        threads = []
+
+        def prepare(path):
+            threads.append(threading.get_ident())
+            return _wss_context(path)
+
+        async with service('wss') as f:
+            with patch('mynofy.client._wss_context', side_effect=prepare):
+                async with await f.connect():
+                    self.assertEqual(len(threads), 1)
+                    self.assertNotEqual(threads[0], loop_thread)
+
+    async def test_strict_wss_profile_or_explicit_runtime_error(self):
+        pq_tls = ssl.OPENSSL_VERSION_INFO >= (3, 5) and hasattr(ssl.SSLContext, 'set_groups')
+        if os.environ.get('MYNOFY_TEST_REQUIRE_PQ_WSS') == '1':
+            self.assertTrue(pq_tls, f'Positive PQ WSS requires Python 3.15 with OpenSSL 3.5+: {ssl.OPENSSL_VERSION}')
+            print(f'Testing strict WSS with {ssl.OPENSSL_VERSION}', flush=True)
+        async with service('pq-wss') as f:
+            ca = f.dir / 'ca.pem'
+            async with service('wss') as classic:
+                mixed = f.dir / 'mixed.pem'
+                mixed.write_bytes(ca.read_bytes() + (classic.dir / 'ca.pem').read_bytes())
+                with self.assertRaisesRegex(ValueError, 'ML-DSA-65-only trust bundle'):
+                    await Client.connect_wss(f.url, owner='local', key=f.key, ca_file=mixed)
+            if not pq_tls:
+                with self.assertRaisesRegex(ValueError, 'Python 3.15 with OpenSSL'):
+                    await f.connect()
+                return
+            async with await f.connect() as client:
+                tls = client._ws.transport.get_extra_info('ssl_object')
+                self.assertEqual(tls.group(), 'X25519MLKEM768')
+                accepted = await client.publish(TOPIC, b'strict WSS')
+                page = await client.poll(TOPIC)
+                self.assertEqual(page.items[0].message.id, accepted.message_id)
+            with self.assertRaises(BrokerError):
+                await f.connect(Key.generate())
+            wrong_host = f.url.replace('localhost', '127.0.0.1')
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                await Client.connect_wss(wrong_host, owner='local', key=f.key, ca_file=ca)
 
     async def test_wrong_owner_unknown_key_and_wrong_expected_identity_are_rejected(self):
         async with service() as f:

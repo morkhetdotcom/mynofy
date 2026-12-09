@@ -665,27 +665,9 @@
           "minLength": 1
         },
         "code": {
-          "enum": [
-            "invalid_frame",
-            "unsupported_version",
-            "unknown_type",
-            "invalid_direction",
-            "unknown_delivery",
-            "not_found",
-            "invalid_cursor",
-            "unauthorized",
-            "forbidden",
-            "resource_exhausted",
-            "internal_error",
-            "rate_limited",
-            "owner_unavailable",
-            "route_conflict",
-            "rotation_in_progress",
-            "rotation_invalid",
-            "confirmation_conflict",
-            "security_storage_busy",
-            "security_storage_unavailable"
-          ]
+          "type": "string",
+          "minLength": 1,
+          "description": "Extensible broker error code. Clients must handle unrecognized codes."
         },
         "detail": {
           "type": "string",

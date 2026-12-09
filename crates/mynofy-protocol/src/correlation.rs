@@ -14,6 +14,13 @@ pub fn is_rotation_commit(raw: Bytes) -> bool {
     })
 }
 
+/// Permit the larger pre-auth frame budget only for authentication proofs.
+pub fn is_auth_proof(raw: Bytes) -> bool {
+    pb::FrameMetadata::decode(raw).is_ok_and(|frame| {
+        frame.version == 1 && matches!(frame.body, Some(pb::MetadataBody::AuthProof(_)))
+    })
+}
+
 /// Extract a client command ID without decoding its payload or executing it.
 ///
 /// The input must be the already bounded WebSocket Bytes buffer. At most 128

@@ -37,7 +37,7 @@ impl Config {
             return Err("Owner TLS overrides require --via-topic".into());
         }
         let key = Zeroizing::new(std::fs::read(required("--key")?)?);
-        let _public = client::crypto::public_key(&key)?;
+        let _public = client::crypto::CredentialKey::from_pkcs8(&key)?.public()?;
         let owner = required("--owner")?;
         let client_id = flags.get("--client-id").cloned();
         #[cfg(unix)]
@@ -46,7 +46,7 @@ impl Config {
             .map(|path| {
                 let expected = client_id
                     .clone()
-                    .unwrap_or_else(|| client::crypto::initial_client_id(&_public));
+                    .unwrap_or_else(|| _public.initial_client_id());
                 checkpoint::Checkpoint::open(std::path::Path::new(path), &owner, &expected)
             })
             .transpose()?;

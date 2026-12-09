@@ -3,8 +3,10 @@ package mynofy
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -52,7 +54,12 @@ func startFixture(t *testing.T, mode string) *fixture {
 		t.Fatal(err)
 	}
 	keypath := filepath.Join(f.dir, "rust.pk8")
-	if data, err := exec.Command(f.binary, "keygen", "--out", keypath).CombinedOutput(); err != nil {
+	strict := mode == "pq-wss"
+	keygen := []string{"keygen", "--out", keypath}
+	if strict {
+		keygen = append(keygen, "--algorithm", "ml-dsa-65")
+	}
+	if data, err := exec.Command(f.binary, keygen...).CombinedOutput(); err != nil {
 		t.Fatalf("Rust keygen: %v %s", err, data)
 	}
 	keybytes, err := os.ReadFile(keypath)
@@ -79,7 +86,7 @@ func startFixture(t *testing.T, mode string) *fixture {
 	cfg["service"] = map[string]any{"id": "local", "unix_socket": socket}
 	f.cfg = Config{Owner: "local", Key: f.key, Socket: socket, Timeout: 2 * time.Second}
 	var address string
-	if mode == "wss" {
+	if mode == "wss" || strict {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -87,21 +94,25 @@ func startFixture(t *testing.T, mode string) *fixture {
 		address = listener.Addr().String()
 		listener.Close()
 		_, port, _ := net.SplitHostPort(address)
-		cert, key := certificate(t)
+		cert, key, root := certificate(t, strict)
 		ca := filepath.Join(f.dir, "ca.pem")
 		keyfile := filepath.Join(f.dir, "server.key")
-		if err = os.WriteFile(ca, cert, 0600); err != nil {
+		certFile := filepath.Join(f.dir, "server.crt")
+		if err = os.WriteFile(ca, root, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(certFile, cert, 0600); err != nil {
 			t.Fatal(err)
 		}
 		if err = os.WriteFile(keyfile, key, 0600); err != nil {
 			t.Fatal(err)
 		}
-		cfg["service"] = map[string]any{"id": "local", "listen": address, "tls": map[string]any{"certificate_file": ca, "private_key_file": keyfile}}
+		cfg["service"] = map[string]any{"id": "local", "listen": address, "require_post_quantum": strict, "tls": map[string]any{"certificate_file": certFile, "private_key_file": keyfile}}
 		f.cfg = Config{Owner: "local", Key: f.key, URL: "wss://localhost:" + port, CAFile: ca, Timeout: 2 * time.Second}
 	}
 	clients := []any{}
 	for _, key := range []*Key{f.key, f.other} {
-		clients = append(clients, map[string]any{"client_id": key.ClientID(), "keys": []any{map[string]any{"algorithm": "ed25519", "public_key": b64(key.PublicKey()), "valid_until": "2035-01-01T00:00:00Z"}}})
+		clients = append(clients, map[string]any{"client_id": key.ClientID(), "keys": []any{map[string]any{"algorithm": key.Algorithm(), "public_key": b64(key.PublicKey()), "valid_until": "2035-01-01T00:00:00Z"}}})
 	}
 	cfg["clients"] = clients
 	topics := cfg["topics"].([]any)
@@ -163,23 +174,55 @@ func startFixture(t *testing.T, mode string) *fixture {
 	t.Fatal("startup deadline")
 	return nil
 }
-func certificate(t *testing.T) ([]byte, []byte) {
+func certificate(t *testing.T, strict bool) ([]byte, []byte, []byte) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	generate := func() crypto.Signer {
+		var key crypto.Signer
+		var err error
+		if strict {
+			key, err = mldsa.GenerateKey(mldsa.MLDSA65())
+		} else {
+			key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	now := time.Now()
+	caKey, leafKey := generate(), generate()
+	ca := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test CA"},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "localhost"},
+		DNSNames: []string{"localhost"}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter,
+		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	root, err := x509.CreateCertificate(rand.Reader, ca, ca, caKey.Public(), caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "localhost"}, DNSNames: []string{"localhost"}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	issuer, err := x509.ParseCertificate(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	private, err := x509.MarshalPKCS8PrivateKey(key)
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer, leafKey.Public(), caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private})
+	private, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root})
 }
+
 func mustDial(t *testing.T, cfg Config) *Client {
 	t.Helper()
 	client, err := Dial(context.Background(), cfg)
@@ -323,7 +366,131 @@ func TestTLSVerification(t *testing.T) {
 			t.Fatalf("accepted %s", mode)
 		}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cfg := f.cfg
+	cfg.CAFile = filepath.Join(f.dir, "missing.pem")
+	if c, err := Dial(ctx, cfg); !errors.Is(err, context.Canceled) {
+		if c != nil {
+			c.Close()
+		}
+		t.Fatalf("cancelled dial reached CA file processing: %v", err)
+	}
 }
+
+func TestExplicitCABundleValidation(t *testing.T) {
+	f := startFixture(t, "wss")
+	classical, err := os.ReadFile(f.cfg.CAFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, pq := certificate(t, true)
+	badDER := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{0x30, 0}})
+	badPEM := []byte("-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n")
+	decorated := "malformed CA certificate PEM boundary"
+	sizeError := "CA file exceeds the 1 MiB limit"
+	firstLine := bytes.IndexByte(classical, '\n') + 1
+	bodyLine := firstLine + bytes.IndexByte(classical[firstLine:], '\n') + 1
+	blankBody := bytes.Join([][]byte{classical[:bodyLine], []byte("\n \t\n"), classical[bodyLine:]}, nil)
+	atLimit := append(bytes.Clone(classical), bytes.Repeat([]byte(" "), maxCAFileBytes-len(classical))...)
+	tests := []struct {
+		name       string
+		bundle     []byte
+		wantError  string
+		checkPeers bool
+	}{
+		{"classical", classical, "", true},
+		{"classical-crlf", bytes.ReplaceAll(classical, []byte("\n"), []byte("\r\n")), "", true},
+		{"blank-lines-in-body", blankBody, "", true},
+		{"at-size-limit", atLimit, "", true},
+		{"over-size-limit", append(bytes.Clone(atLimit), '\n'), sizeError, true},
+		{"mixed", bytes.Join([][]byte{classical, pq}, nil), "ML-DSA-65-only trust bundle", true},
+		{"indented-begin", bytes.Join([][]byte{classical, []byte(" \t"), pq}, nil), decorated, true},
+		{"bom-before-begin", bytes.Join([][]byte{classical, []byte("\xef\xbb\xbf"), pq}, nil), decorated, true},
+		{"end-with-suffix", bytes.ReplaceAll(classical, []byte("-----END CERTIFICATE-----\n"),
+			[]byte("-----END CERTIFICATE----- \n")), decorated, true},
+		{"invalid-der", bytes.Join([][]byte{classical, badDER}, nil), "invalid CA certificate", true},
+		{"invalid-pem-first", bytes.Join([][]byte{badPEM, classical}, nil), "malformed CA certificate PEM block", false},
+		{"invalid-pem-last", bytes.Join([][]byte{classical, badPEM}, nil), "malformed CA certificate PEM block", false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := f.cfg
+			cfg.CAFile = filepath.Join(f.dir, test.name+".pem")
+			if err := os.WriteFile(cfg.CAFile, test.bundle, 0600); err != nil {
+				t.Fatal(err)
+			}
+			c, err := Dial(context.Background(), cfg)
+			if c != nil {
+				defer c.Close()
+			}
+			accepted := test.wantError == ""
+			if accepted && err != nil {
+				t.Fatalf("Go rejected a valid CA bundle: %v", err)
+			}
+			if !accepted && (err == nil || !strings.Contains(err.Error(), cfg.CAFile) ||
+				!strings.Contains(err.Error(), test.wantError)) {
+				t.Fatalf("Go did not reject %s as a CA file error: %v", cfg.CAFile, err)
+			}
+			if !test.checkPeers {
+				return
+			}
+
+			// Exercise the same CA file against the same owner with the Rust CLI
+			// and, when available, the Python SDK installed by the CI runner.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			keyPath := filepath.Join(f.dir, "rust.pk8")
+			cmd := exec.CommandContext(ctx, f.binary, "client", "--url", cfg.URL, "--ca", cfg.CAFile,
+				"--owner", cfg.Owner, "--key", keyPath)
+			cmd.Stdin = strings.NewReader("{\"version\":1,\"type\":\"get_catalog\",\"id\":\"ca-file\",\"name\":\"mynofy\",\"catalog_version\":1}\n")
+			output, err := cmd.CombinedOutput()
+			if ctx.Err() != nil || (err == nil) != accepted ||
+				(accepted && !bytes.Contains(output, []byte(`"type":"catalog"`))) {
+				t.Fatalf("Rust CA validation: %v %s", err, output)
+			}
+			checkDiagnostic := test.wantError == decorated || test.wantError == sizeError
+			if checkDiagnostic && (!bytes.Contains(output, []byte(cfg.CAFile)) ||
+				!bytes.Contains(bytes.ToLower(output), []byte(strings.ToLower(test.wantError)))) {
+				t.Fatalf("Rust did not report %q in %s: %s", test.wantError, cfg.CAFile, output)
+			}
+			if python := os.Getenv("MYNOFY_PYTHON"); python != "" {
+				script := `import asyncio, sys
+from pathlib import Path
+from mynofy import Client, Key
+
+async def main():
+    url, ca, key, expected, expected_error = sys.argv[1:]
+    try:
+        client = await Client.connect_wss(url, owner="local", key=Key(Path(key).read_bytes()),
+                                          ca_file=ca, timeout=2)
+    except ValueError as error:
+        assert expected == "reject"
+        if expected_error:
+            assert ca in str(error) and expected_error.lower() in str(error).lower(), str(error)
+    else:
+        async with client:
+            assert expected == "accept"
+            assert await client.get_catalog(name="mynofy", version=1)
+
+asyncio.run(main())`
+				expected := "reject"
+				if accepted {
+					expected = "accept"
+				}
+				expectedError := ""
+				if checkDiagnostic {
+					expectedError = test.wantError
+				}
+				cmd := exec.CommandContext(ctx, python, "-c", script, cfg.URL, cfg.CAFile, keyPath, expected, expectedError)
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("Python CA validation: %v %s", err, output)
+				}
+			}
+		})
+	}
+}
+
 func TestRotationAndCrossSDKKeys(t *testing.T) {
 	f := startFixture(t, "unix")
 	ctx := context.Background()
@@ -373,5 +540,48 @@ asyncio.run(main())`
 		if data, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("Python interoperability: %v %s", err, data)
 		}
+	}
+}
+
+func TestPostQuantumNativeRoundtripAndRotation(t *testing.T) {
+	f := startFixture(t, "pq-wss")
+	ctx := context.Background()
+	client := mustDial(t, f.cfg)
+	published, err := client.Publish(ctx, topic, Bytes([]byte("PQ content"), ""), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := GeneratePostQuantumKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(f.dir, "go-pq.pk8")
+	if err := os.WriteFile(keyPath, fresh.PrivateBytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.Rotate(ctx, fresh)
+	if err != nil || result.GetClientId() != f.key.ClientID() || result.GetTokenId() != fresh.TokenID() {
+		t.Fatalf("ML-DSA-65 rotation: %v %v", result, err)
+	}
+
+	legacy := f.cfg
+	legacy.Key = f.other
+	if connection, err := Dial(ctx, legacy); err == nil {
+		connection.Close()
+		t.Fatal("strict owner accepted a registered Ed25519 credential")
+	}
+	rotatedConfig := f.cfg
+	rotatedConfig.Key = fresh
+	rotatedConfig.ClientID = f.key.ClientID()
+	rotated := mustDial(t, rotatedConfig)
+	msg, err := rotated.GetMessage(ctx, published.GetMessageId())
+	if err != nil || !bytes.Equal(msg.GetMessage().GetPayload().GetData(), []byte("PQ content")) {
+		t.Fatalf("original ownership after rotation: %v %v", msg, err)
+	}
+	cmd := exec.Command(f.binary, "client", "--url", f.cfg.URL, "--ca", f.cfg.CAFile,
+		"--owner", f.cfg.Owner, "--key", keyPath, "--client-id", rotatedConfig.ClientID)
+	cmd.Stdin = strings.NewReader("{\"version\":1,\"type\":\"get_catalog\",\"id\":\"pqc\",\"name\":\"mynofy\",\"catalog_version\":1}\n")
+	if data, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(data, []byte(`"type":"catalog"`)) {
+		t.Fatalf("Rust reading Go ML-DSA-65 key: %v %s", err, data)
 	}
 }

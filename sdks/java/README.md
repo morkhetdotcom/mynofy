@@ -21,7 +21,7 @@ In his own Maven project:
 <dependency>
   <groupId>dev.mynofy</groupId>
   <artifactId>mynofy-client</artifactId>
-  <version>0.5.0-SNAPSHOT</version>
+  <version>1.0.0</version>
 </dependency>
 ```
 
@@ -77,6 +77,12 @@ establish continuity. The application stores its own progress.
 <a id="wss-und-unix-sicherheit"></a>
 
 ## WSS and Unix security
+
+The native Java 17 SDK uses Ed25519 credentials. For an owner enforcing
+the post-quantum profile, invoke `mynofy client` via `ProcessBuilder` with an
+ML-DSA-65 key and pass JSONL requests through stdin. Supply `--ca` for WSS
+or `--socket` for a Unix connection. [Getting started](../../docs/getting-started.md) ·
+[Post-quantum security](../../docs/security.md#post-quantum-target-for-v100)
 
 ```java
 var config = Client.Config.wss(

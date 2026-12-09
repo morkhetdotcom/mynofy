@@ -81,14 +81,24 @@ establish continuity. The application stores its own progress.
 
 ## WSS and other operations
 
+Use `GeneratePostQuantumKey()` to create an ML-DSA-65 client credential.
+An explicit ML-DSA-65 CA bundle selects the strict WSS profile. An explicit CA
+file must be a regular file of at most 1 MiB, and every certificate entry must
+parse successfully. A bundle that mixes
+ML-DSA-65 and classical roots is rejected. The same credential can authenticate
+over a Unix socket. [Post-quantum security](../../docs/security.md#post-quantum-target-for-v100)
+
 Set WSS `URL: "wss://localhost:8080"` instead of `Socket`, optional `CAFile:
 ".local/demo/ca.crt"`. Without CA file, the system trustroots apply. TLS at least 1.3, hostname
 check, no unsafe option, redirects or proxy environment variables. Unix checks socket mode 0600,
 directory protection and kernel peer UID below Linux/macOS; missing peer check leads to
 cancellation. Native macOS tests are pending; the Darwin code is crosscompiled.
 
-All operations take a `context.Context`. `Config.Timeout` limits connection setup including
-authentication and one exchange each; default ten seconds.
+All operations take a `context.Context`. `Config.Timeout` defaults to ten seconds
+for dialing and for each request exchange. Dial uses the same deadline through
+connection setup and authentication and checks it between certificate decodes.
+Local filesystem calls, PEM scanning and individual certificate decodes run
+synchronously and can delay the return beyond the deadline.
 
 - `Publish(ctx, topic, payload, expires)`: maximum 4096 raw bytes or one event; `expires` is
   optional `*time.Time`, otherwise the topic policy will decide.
@@ -114,11 +124,16 @@ Context cancellation and timeout are testable with `errors.Is`. `ErrBusy` denies
 operations without queue; `Close` also cancels an ongoing exchange. No automatic retries,
 reconnections or backoff strategies.
 
-`GenerateKey`, `PublicKey`, `TokenID`, `ClientID` liefern registration data;
-`PrivateBytes` exportiert Rust/Python-kompatibles PKCS#8 v2. `ParseKey` akzeptiert
-canonical PKCS #8 v1 and the thoroughly checked Rust v2 structure including matching of the
-included public key. Store private key files with 0600. Go does not guarantee complete deletion
-of all key copies from memory.
+`GenerateKey()` generates Ed25519 and `GeneratePostQuantumKey()` generates ML-DSA-65.
+`PublicKey`, `TokenID` and `ClientID` return registration data.
+
+| Algorithm | `PrivateBytes` export | `ParseKey` import |
+| --- | --- | --- |
+| Ed25519 | PKCS#8 DER v2, version field `1`, with the public key embedded | Canonical PKCS#8 DER v1 or the supported v2 structure with a matching public key |
+| ML-DSA-65 | Seed-only PKCS#8 DER v1, version field `0` | Canonical seed-only PKCS#8 DER v1 for the ML-DSA-65 parameter set |
+
+Store private key files with mode `0600`. Go does not guarantee complete deletion
+of all key copies from memory. [RFC 5958](https://www.rfc-editor.org/rfc/rfc5958.html#section-2)
 
 `Rotate(ctx, newKey)` assumes that the new key is already stored securely
 Success closes the old session; reconnect with new key and original `Config.ClientID`; keep both

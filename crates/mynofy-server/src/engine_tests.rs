@@ -443,6 +443,46 @@ fn rotation_preserves_identity_content_and_rate_bucket_but_invalidates_old_key()
     assert!(e.clients[&f.ids[0]].bucket.units < e.config.limits.client_burst * 1000);
 }
 #[test]
+fn rotation_cannot_extend_the_provisioned_credential_expiry() {
+    for (provisioned_seconds, policy_seconds) in [(90, 86_400), (86_400, 90)] {
+        let mut f = fixture();
+        let provisioned_until = NOW + provisioned_seconds * 1000;
+        f.cfg.clients[0].keys[0].valid_until = protocol::timestamp(provisioned_until).unwrap();
+        f.cfg.rotation.key_validity_seconds = policy_seconds;
+        let expected = NOW + provisioned_seconds.min(policy_seconds) * 1000;
+        let mut e = Engine::new(f.cfg, NOW).unwrap();
+        let session = auth(&mut e, &f.keys[0], NOW);
+        let new = crypto::generate_key().unwrap();
+        let (offer, ready, secret) = rotation(&mut e, session, NOW);
+        let valid_until = protocol::timestamp(expected).unwrap();
+        assert_eq!(offer["new_valid_until"], valid_until);
+        assert_eq!(ready["new_valid_until"], valid_until);
+        let commit = commit_request(&e, &f.ids[0], &f.keys[0], &new, &offer, &ready, &secret);
+        let complete = send(&mut e, session, commit, NOW + 100);
+        assert_eq!(complete["type"], "rotation_complete");
+        assert_eq!(complete["client_id"], f.ids[0]);
+        assert_eq!(complete["valid_until"], valid_until);
+        let fresh = auth(&mut e, &new, expected - 1);
+        assert_eq!(
+            publish(&mut e, fresh, json!("before expiry"), expected - 1)["type"],
+            "result"
+        );
+        assert!(!e.authenticated(fresh, expected));
+        let probe = e.connect(expected).unwrap();
+        assert_eq!(
+            send(
+                &mut e,
+                probe,
+                json!({
+                    "version":1,"type":"auth_hello","id":"expired","token_id":complete["token_id"]
+                }),
+                expected
+            )["code"],
+            "unauthorized"
+        );
+    }
+}
+#[test]
 fn rotation_timeout_keeps_old_key_and_does_not_reset_attempt_budget() {
     let mut f = fixture();
     f.cfg.rotation.attempts_per_client = 1;

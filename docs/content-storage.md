@@ -246,14 +246,24 @@ Back up the manifest and its referenced topic files together while no save is ru
 
 ## Change from the previous owner-checkpoint
 
-Remove the previous global `content_storage.save_interval_seconds`. Remove this field from the
-CFG and set desired strategies explicitly to the topics; without specifying, the respective
-topic remains RAM. An old individual `MYNCP001` checkpoint is checked offline with `storage
-preview-legacy` and transferred to topic files and manifest with `storage migrate-legacy`, with
-the same global secret mode. All stored topics need an explicit CFG definition and at least one
-persistent strategy. Otherwise, the start will stop without replacing the old checkpoint with
-empty content. Topics configured as RAM will not be adopted. The new manifest commit will
-receive the old stored state until the change is successful.
+Stop the service and keep a copy of the previous checkpoint and security store.
+Remove the old global `content_storage.save_interval_seconds` and configure storage
+for each topic. Define every stored topic in the configuration and select a
+persistent strategy for each topic you want to retain. Topics configured as
+RAM are omitted. Keep the existing secret mode to read the `MYNCP001` checkpoint.
+
+```sh
+mynofy storage preview-legacy --config service.yaml
+# Set content_storage.store_id in service.yaml to a new 32-digit hexadecimal ID.
+mynofy content-init --config service.yaml
+mynofy storage migrate-legacy --config service.yaml
+mynofy serve --config service.yaml
+```
+
+Use the existing content directory when running `content-init`. This binds the
+volume to the configured ID, which regular startup requires. Offline migration
+can also convert an unbound volume older than this format, so a successful
+migration alone does not establish that the volume is ready to serve.
 
 <a id="verifikation"></a>
 

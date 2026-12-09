@@ -18,7 +18,7 @@
         },
         "token_id": {
           "type": "string",
-          "pattern": "^ed25519:[A-Za-z0-9+/]{43}=$"
+          "pattern": "^(ed25519|ml-dsa-65):[A-Za-z0-9+/]{43}=$"
         }
       },
       "required": [
@@ -82,8 +82,8 @@
         },
         "signature": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9+/]{86}==$",
-          "description": "Kanonisches Standard-Base64 mit Padding, dekodiert exakt 64 Bytes."
+          "pattern": "^([A-Za-z0-9+/]{86}==|[A-Za-z0-9+/]{4412})$",
+          "description": "Canonical standard Base64 of a 64-byte Ed25519 or 3309-byte ML-DSA-65 signature."
         }
       },
       "required": [
@@ -110,7 +110,7 @@
         },
         "client_id": {
           "type": "string",
-          "pattern": "^client:ed25519:[A-Za-z0-9+/]{43}=$",
+          "pattern": "^client:(ed25519|ml-dsa-65):[A-Za-z0-9+/]{43}=$",
           "description": "Stabile Identit\u00e4t aus dem ersten Public Key, keine Kennung des jeweils aktuellen Schl\u00fcssels."
         },
         "service_id": {

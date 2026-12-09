@@ -1,22 +1,21 @@
 <a id="abhängigkeiten-des-ersten-rust-prototyps"></a>
 
-# Dependencies of the first Rust prototype
+# Rust dependencies
 
-The workspace declares fifteen different direct external dependencies, plus internal path
-dependencies between its four crates. There are no additional dev dependencies. There are no Git
-dependencies, `[patch]` overrides, or project-specific forks. `Cargo.lock` keeps the resolution
-versions and registry checksums.
+The workspace uses registry dependencies and internal path dependencies.
+`Cargo.lock` records the resolved versions and registry checksums.
 
 | Crate | Utilisation | Upstream |
 | --- | --- | --- |
 | `tokio` | Async-Runtime, TCP, timer, limited parallelism. | [tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
-| `tokio-rustls` | TLS 1.3 with Rustls; PEM processing via its existing PKI types. | [rustls/tokio-rustls](https://github.com/rustls/tokio-rustls) |
+| `rustls`, `tokio-rustls` | TLS 1.3, hybrid X25519+ML-KEM-768 and asynchronous TLS streams. | [rustls](https://github.com/rustls/rustls) · [tokio-rustls](https://github.com/rustls/tokio-rustls) |
+| `x509-cert` | Inspect certificate algorithms for the strict TLS profile. | [RustCrypto/formats](https://github.com/RustCrypto/formats) |
 | `tokio-tungstenite` | WebSocket handshake and frames, without further web framework. | [snapview/tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) |
 | `futures-util` | Required Stream-/Sink-extensions; Features limited to `std` and `sink`. | [rust-lang/futures-rs](https://github.com/rust-lang/futures-rs) |
 | `serde` | Typed configuration and protocol fields. | [serde-rs/serde](https://github.com/serde-rs/serde) |
 | `serde_json` | JSON frames and CFG; duplicate keys are also explicitly rejected. | [serde-rs/json](https://github.com/serde-rs/json) |
 | `saphyr-parser` | YAML configuration: pure event parser without default features; no Alias-/Tag-processing by the application. | [saphyr-rs/saphyr](https://github.com/saphyr-rs/saphyr) |
-| `aws-lc-rs` | The same official provider for Rustls and Ed25519, SHA -256, HMAC, CSPRNG, PBKDF2 and AES - GCM. | [aws/aws-lc-rs](https://github.com/aws/aws-lc-rs) |
+| `aws-lc-rs` | The Rustls provider and the implementation of Ed25519, ML-DSA-65, SHA-256, HMAC, CSPRNG, PBKDF2 and AES-GCM. | [aws/aws-lc-rs](https://github.com/aws/aws-lc-rs) |
 | `base64` | Canonical Token-/key-/Cursor-Encoding. | [marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) |
 | `time` | RFC -3339 validation and formatting. | [time-rs/time](https://github.com/time-rs/time) |
 | `prost` | Protobuf Messages and Derives; no runtime descriptor framework. | [tokio-rs/prost](https://github.com/tokio-rs/prost) |
@@ -56,6 +55,10 @@ Protobuf adds prost 0.14.5 from the official upstream. `prost-derive` brings nec
 macro dependencies (among others anyhow/itertools/syn). No prost-build, vendored protoc or build
 generator as cargo dependency. Python/Rustfmt regenerate only when developing the checked-in
 types; details in [Protobuf guide](protobuf.md).
+
+The CLI integration suite uses the existing `der` and `x509-cert` crates to
+build ephemeral ML-DSA-65 test certificates on platforms with an older
+OpenSSL CLI.
 
 For the early [Rechteabbau](privileges.md) The official upstreams of rustix 1.1.6 (Bytecode
 Alliance) and nix 0.31.3 were reviewed. CLI selects their bindings platform-specific. The server

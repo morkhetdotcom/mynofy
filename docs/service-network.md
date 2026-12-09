@@ -9,6 +9,12 @@ are tested. [Runtime peer management](runtime-peers.md) adds incoming peer shari
 local certificate revocation; listeners, CA files, and upstream address remain start
 configuration.
 
+With the strict post-quantum profile, each mTLS link and the end-to-end TLS
+session use X25519+ML-KEM-768 and ML-DSA-65 certificates. Provision a matching
+CA and leaf certificates for each hop. The outer connection checks the
+proxy, while the inner connection independently checks the topic owner.
+[Post-quantum security](security.md#post-quantum-target-for-v100)
+
 ```text
 Client ── WebSocket to edge ── mTLS link to hub ── mTLS link to owner
        ╰──────────────── innere TLS-session ────────────────────╯

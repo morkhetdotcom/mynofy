@@ -305,6 +305,7 @@ mod snapshot_tests {
         engine::Engine,
     };
     use serde_json::json;
+    use std::time::{Duration, Instant};
     #[test]
     fn snapshot_growth_is_rejected_before_mutation_and_capacity_is_reusable() {
         let (e, _, _) = setup();
@@ -360,13 +361,13 @@ mod snapshot_tests {
             sync: false,
             directory: directory.clone(),
             queue_capacity: 4,
-            compact_after_records: 1,
+            compact_after_records: 3,
         });
         let raw = serde_json::to_string(&cfg).unwrap();
         assert!(raw.len() <= 32 * 1024 * 1024);
         cfg = Config::parse(std::path::Path::new("review.json"), &raw).unwrap();
         drop(raw);
-        let baseline = cfg.clone();
+        let mut baseline = cfg.clone();
         let mut engine = Engine::new(cfg, 1_800_000_000_000).unwrap();
         let snapshot = std::fs::metadata(directory.join("snapshot")).unwrap().len();
         println!(
@@ -421,22 +422,31 @@ mod snapshot_tests {
         engine
             .admin(Command::PeerSet { peer }, 1_800_000_000_000)
             .unwrap();
-        let mut durable = false;
-        for _ in 0..400 {
-            let status =
-                serde_json::to_value(engine.admin(Command::Status {}, 1_800_000_000_000).unwrap())
-                    .unwrap();
-            if status["security_storage"]["durable_sequence"] == 3
-                && status["security_storage"]["snapshot_sequence"] == 3
-            {
-                assert!(status["security_storage"]["last_error"].is_null());
-                durable = true;
-                break;
+        for field in ["durable_sequence", "snapshot_sequence"] {
+            let started = Instant::now();
+            loop {
+                let status = serde_json::to_value(
+                    engine.admin(Command::Status {}, 1_800_000_000_000).unwrap(),
+                )
+                .unwrap();
+                let storage = &status["security_storage"];
+                assert_eq!(storage["submitted_sequence"], 3, "{storage}");
+                let elapsed = started.elapsed();
+                if storage[field] == 3 {
+                    if field == "snapshot_sequence" {
+                        assert!(storage["last_error"].is_null(), "{storage}");
+                    }
+                    break;
+                }
+                assert!(
+                    elapsed < Duration::from_secs(30),
+                    "{field} did not reach sequence 3 after {elapsed:?}; security status: {storage}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(durable, "accepted security state was not compacted");
         drop(engine);
+        baseline.security_storage.as_mut().unwrap().minimum_sequence = Some(3);
         let restarted = Engine::new(baseline, 1_800_000_001_000).unwrap();
         assert!(
             restarted

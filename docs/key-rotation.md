@@ -1,12 +1,10 @@
 <a id="kontrollierter-schlüsselwechsel"></a>
 
-# Controlled key change
+# Client key rotation
 
-Draft according to the project decision of November 11, 2026.The client-side launched process is
-implemented in the local prototype; the specific [Frames and cryptographic bonds](protocol.md)
-is documented.Only the client initiates the change; server-side offerers are not provided. This
-is a change of the client token at the application level, no TLS renegotiation and no TLS
-traffic key update.
+The client initiates rotation while its current credential is valid. Rotation replaces the
+application credential and preserves the stable identity. TLS keys have a separate lifecycle.
+[Protocol frames](protocol.md)
 
 <a id="identität-und-gültigkeit"></a>
 
@@ -17,18 +15,14 @@ by `token_id`. It remains the same for all subsequent authorized key changes. Th
 fingerprint, on the other hand, identifies exactly one current key. Display names such as
 `codex` are not a property identifier and cannot take over an old identity by re-creation.
 
-Registration and change are per owner. Change to an owner does not update other owners. The
-client must manage the associated current private keys per owner. Global synchronization is not
-foreseen. The conceptual rules of change are specified; the concrete frames and cryptographic
-parameters mentioned below are implementation tasks.
+Registration and rotation are per owner. The client manages the current private key for each
+owner.
 
 The service keeps the assignment of stable identity, current key, validity period and lock
 status in the RAM. At the start of the process, the baseline is loaded from the
 [configuration file](configuration.md) and the current [security state](security-journal.md) is
-restored. Runtime change and locks are automatically stored asynchronously. The client requires
-corresponding validity metadata. A raw Ed25519 public key itself contains neither expiration
-date nor revocation information; these are from the registration. A TLS certificate has its own
-separate life cycle.
+restored. By default, the successful commit reply confirms that the updated credential is durable.
+Validity and revocation are registration metadata.
 
 A change is only allowed as long as the existing token is still valid and not blocked and the
 connection has thus been authenticated. If the token is blocked or has already expired, it must
@@ -39,10 +33,9 @@ the new public key.
 
 <a id="vorgesehener-ablauf-mit-shared-secret"></a>
 
-## Scheduled Expiration with Shared Secret
+## Rotation with a shared secret
 
-1. The client recognizes the upcoming expiration date and asks on the existing authenticated WSS
-   connection if the key change should begin.
+1. The client requests rotation over the existing authenticated WSS or Unix connection.
 2. The opposite office confirms that only one change per identity must be pending at the same
    time. Both sides know a unique change ID and a short period of time.
 3. The initiator creates a cryptographic random, one-time shared secret and transmits it
@@ -63,19 +56,23 @@ the new public key.
    are discarded after success, cancellation or deadline.
 
 Withdrawal of rights, token revocation and expiration take precedence over a change that has not
-yet been completed. An initiated change may not itself extend the validity. Pending normal Auth
-Challenges involving a replaced or revoked key become invalid; acceptance of the proof and
-binding of the session must be atomically verified against the current configuration.
+yet been completed. At the start of rotation, the owner sets the replacement expiry to the earlier
+of the old credential's `valid_until` and the current time plus `rotation.key_validity_seconds`.
+Repeated rotations preserve or shorten that original window. To extend access, an administrator
+can register a key with a later expiry for the same stable identity and revoke the superseded key.
+Pending authentication challenges for a replaced or revoked key become invalid.
 
 <a id="fristende-und-neustart-des-vorgangs"></a>
 
 ## End date and restart of the process
 
-Each task has a fixed deadline from the configuration. If it is not completed by then, Shared
-Secret, reserved new key and pending challenges of this task expires. A new attempt starts
-completely with new change ID and new Shared Secret. An old task does not continue after
-deadline. There is a rate limit for each stable client ID for started change, shared across all
-connections; a timeout does not reset this budget.
+The transaction deadline is the earlier of the start time plus
+`rotation.timeout_seconds` and the replacement key's expiry. At the deadline
+the owner discards the pending exchange. If the current credential still
+authenticates, a late commit receives a correlated `rotation_invalid` error.
+The current key and security journal sequence remain unchanged. A retry uses
+a new transaction ID and shared secret and counts against the same per-client
+rotation rate limit.
 
 Before the atomic commit, the previous key remains relevant. After a successful commit, the new
 key is relevant even if the response was lost. A deadline does not roll back a previously
@@ -90,23 +87,28 @@ check and the commit are serialized against the current configuration generation
 not protect against every distributed attack; additional Listener-/Quellenlimits already apply
 to successful authentication.
 
+## Post-quantum migration
+
+Rotation may replace Ed25519 with ML-DSA-65 while retaining the stable
+identity. The AES-256-GCM field carries either the 32-byte Ed25519 or
+1952-byte ML-DSA-65 raw public key, followed by its 16-byte authentication
+tag before Base64 encoding. The proof uses the replacement key's algorithm.
+ML-DSA-65 to Ed25519 rotation is rejected. Strict owners require existing
+ML-DSA-65 credentials for login, so migrate classical clients before
+enabling the strict profile. [Migration commands](security.md#post-quantum-target-for-v100)
+
 <a id="umsetzung-des-lokalen-prototyps"></a>
 
-## Implementation of the local prototype
+## Protocol and CLI
 
-The client initiates `rotation_start`; the confirming offer contains deadline and new owner
-validity. only after that the client creates the shared secret and sends it with
-`rotation_confirm` The service responds with nonce and proof challenge without sending back the
-secret. `rotation_commit` transportiert den AES -256- GCM The replacement is an atomic core step
-without any atomic key. Netzwerk-I/O within the commit.
+`rotation_start` returns the transaction deadline and replacement expiry. The client
+creates the shared secret and sends it with `rotation_confirm`. The owner sends back a
+nonce and proof challenge. The client submits the encrypted public key and signed proof
+in `rotation_commit`. The owner applies the replacement atomically under its core lock.
 
-Shared secrets are deleted in the server state by `zeroize` when discarded. The CLI client keeps
-old and new private files separate; a new key does not overwrite an existing path. The current
-local prototype does not support a rotation initiated manually on the client side. A server-side
-trigger is not provided. Automatic expiration warnings and a permanent change state are not
-implemented. An independently re-provisioned identity is derived from its first public key and
-does not take over any existing ACLs or contents. Regular client-initiated rotation, on the
-other hand, receives the stable client ID.
+Run `mynofy rotate` to initiate the exchange manually. The CLI writes the new private key
+to a separate file before the commit and refuses to overwrite an existing file. The owner
+zeroizes the pending shared secret when it discards the transaction.
 
 A public key is not a secret. The additional shared secret can tie the change to an agreed
 process, but does not protect a key exchange without the already authenticated TLS channel. The

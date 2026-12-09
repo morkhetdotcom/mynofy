@@ -366,6 +366,12 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.ok(f, 'mynofy_get_message "$1"', sent['message_id'], env=env)['message']['payload']['data'], base64.b64encode(b'before').decode())
         self.assertEqual(call('mynofy_rotate "$1"', str(fresh), env=env).returncode, 20)
         self.assertEqual(self.ok(f, 'mynofy_get_catalog', env=env)['catalog']['name'], 'mynofy')
+        pq = f.dir / 'post-quantum.pk8'
+        migrated = self.ok(f, 'mynofy_rotate "$1" ml-dsa-65', str(pq), env=env)
+        self.assertEqual(migrated['client_id'], f.key['client_id'])
+        self.assertTrue(migrated['token_id'].startswith('ml-dsa-65:'))
+        env['MYNOFY_KEY'] = str(pq)
+        self.assertEqual(self.ok(f, 'mynofy_get_catalog', env=env)['catalog']['name'], 'mynofy')
 
     def test_batch_session_and_tls_failures(self):
         f = self.fixture('wss')

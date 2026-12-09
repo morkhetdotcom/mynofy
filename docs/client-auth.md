@@ -1,16 +1,19 @@
 # Client authentication and access control
 
-Clients generate an Ed25519 keypair and register the public key with the
+Clients generate an Ed25519 or ML-DSA-65 keypair and register the public key with the
 owner. Each connection proves possession of the private key. The owner
 then applies its ACL to operations on exact topic names. The token ID
 identifies the registered key.
 
 ## Keys and stable identity
 
-- Ed25519 public keys are 32 bytes and signatures are 64 bytes. Keep private
-  keys in the client credential store. [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html)
-- A `token_id` is `ed25519:` followed by padded standard Base64 of the
-  SHA-256 digest of the raw public key. An owner computes it at registration.
+- Ed25519 public keys are 32 bytes and signatures are 64 bytes. ML-DSA-65
+  public keys are 1952 bytes and signatures are 3309 bytes.
+- A `token_id` is the algorithm prefix (`ed25519:` or `ml-dsa-65:`) followed
+  by padded standard Base64 of the SHA-256 digest of the raw public key.
+  The owner computes the token at registration.
+- An owner with `service.require_post_quantum: true` accepts only ML-DSA-65
+  credentials. [Post-quantum security](security.md#post-quantum-target-for-v100)
 - The initial `client_id` is `client:` followed by the first key's token ID.
   An authorized rotation keeps that stable identity and changes the key's
   token ID. An independently registered keypair starts a new identity.
@@ -57,12 +60,12 @@ form. The broker transports application frames as binary Protobuf.
 
 ### Signed bytes
 
-The client signs this concatenation with ordinary Ed25519.
+The client signs this concatenation using the registered algorithm. ML-DSA-65 uses pure signing with an empty context.
 
 ```text
 ASCII("mynofy-client-auth-v1") || 0x00
 || nonce_raw_32_bytes
-|| public_key_raw_32_bytes
+|| public_key_raw (32 bytes for Ed25519 or 1952 bytes for ML-DSA-65)
 || u32_big_endian(length(service_id_utf8)) || service_id_utf8
 ```
 

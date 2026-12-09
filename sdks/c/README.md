@@ -165,6 +165,11 @@ exceptions are handled by a C stack.
 
 ## Error, termination and rotation
 
+Use `mynofy_key_generate_algorithm` with `"ml-dsa-65"` to generate a
+post-quantum client credential. For strict WSS, supply the ML-DSA-65 CA in
+the connection options. For a tunnel, supply the CAs for the proxy and
+the owner separately. [Post-quantum security](../../docs/security.md#post-quantum-target-for-v100)
+
 Status is `MYNOFY_OK` or a code from `enum mynofy_status`. `mynofy_error` contains code, limited
 NUL-terminated diagnosis, broker code and optional `retry_after_ms`.
 
@@ -173,10 +178,26 @@ discard it. `outcome_unknown` indicates that Publish/Rotation could already be e
 resend automatically. Reconcile familiar messages and local state, explicitly reconnect. There
 are no automatic ACKs, reconnects, poll loops, state files or admin functions.
 
-`config.timeout_ms` Limited connection setup including authentication
-and one operation each, standard 10000 ms. The complete key change also has this budget; in
-addition, the deadlines of the owner and the fixed Phasen-/Austauschlimits of the Rust transport
-apply.
+`config.timeout_ms` sets one budget for connection setup and authentication and
+one budget per operation, including a complete key rotation. It defaults to
+10,000 ms. Owner deadlines and the Rust transport's phase limits also apply.
+The SDK uses one I/O runtime and four shared slots for blocking CA import,
+DNS lookup and Unix socket path checks. A timed-out connection can return
+while a started job holds its slot. A connection that needs a slot receives
+`MYNOFY_BUSY` immediately if all slots are occupied. Existing connections can
+continue to operate.
+
+When the last client is freed, the runtime joins its idle workers before
+returning. If a blocking job is still running, the runtime shuts down in the
+background. New connections receive `MYNOFY_BUSY` until that runtime finishes.
+Retry after a short application-controlled delay.
+
+Before unloading the shared library, stop new SDK calls, let active calls
+return, and free all client, response and key handles. Call
+`mynofy_shutdown(&error)` and wait for `MYNOFY_OK` before unloading. The call
+joins any remaining SDK workers without a deadline. It returns `MYNOFY_BUSY`
+while a client or connection attempt owns the runtime. Repeated shutdown
+calls are safe, and the next connect can create a new runtime.
 
 Before `mynofy_rotate` create the new key with `mynofy_key_generate` and save it safely via
 `mynofy_key_pkcs8`, e.g. exclusive file with mode 0600. Success closes the old session.
@@ -192,11 +213,16 @@ As a normal user with Rust/Cargo, C11 compiler, Python standard library and Open
 cargo clippy --locked -p mynofy-client-c --all-targets -- -D warnings
 ```
 
-Rust unit tests check FFI input, Verlust/Timeout/Busy/Close, response binding, structured rate
-limits, panic limit, common event wire vectors. A separately compiled C program checks real
-Unix-/WSS-services, ACL, bytes and events, paging, views for client sharing and rotation with
-Rust CLI login. Linux also checks that no SDK-I/O-Threads remains after client sharing. The
-stand-alone C example is compiled and executed.
+Rust unit tests check FFI input, lost responses, timeouts, concurrent close,
+busy clients, response binding, structured rate limits, panic containment and
+shared event vectors. The timeout tests check that a blocked worker keeps its
+slot, repeated dials cannot start a second runtime, and explicit shutdown
+waits for the worker. A separately compiled C program
+checks real Unix and WSS services, ACLs, payloads, paging, borrowed views and
+rotation with a Rust CLI login. It checks the shutdown status with a live
+client and after the last client is freed. Linux also checks that SDK I/O
+threads exit on normal cleanup. The tests compile and run the standalone C
+example.
 
 The stdlib test fixture is shared with the Bash suite; neither Bash SDK nor CLI are runtime
 dependencies of the C application. TLS-/Mehrhop-checks of the shared Rust transport remain in

@@ -232,11 +232,14 @@ reply that has not already been released.
 
 [Peer Identity and Handshake](service-links.md) remain separate from the client protocol. Owner-/Next-Hop-resolution and permissions information are described in [topic-routing.md](topic-routing.md). The original client authenticates itself to the owner via a mediated, owner-terminated session. The implemented tunnel carries the original client protocol to the owner without reader-confirmation state. An intermediate entity may not make itself a producer or identify a hop as a confirmed final receipt by forwarding. Global producer queries about multiple owners are not part of the prototype.
 
-## error codes
+## Error codes
+
+The `code` field is an extensible, nonempty string in Protobuf and JSONL.
+Treat new codes as broker errors and retain the detail for diagnosis.
 
 | Code | Meaning |
 | --- | --- |
-| `invalid_frame` | Invalid JSON, field structure or expiration outside the policy. |
+| `invalid_frame` | Invalid frame, field structure or expiration outside the policy. |
 | `unsupported_version` | The version is not supported. |
 | `unknown_type` | Type is not supported. |
 | `invalid_direction` | Type was sent in the wrong direction. |
@@ -247,6 +250,7 @@ reply that has not already been released.
 | `resource_exhausted` | Resource limit prevents the operation. |
 | `security_storage_busy` | Security writing queue full; no change in security status. |
 | `security_storage_unavailable` | Security writer failed; details about the RAM-/stored state provides the admin diagnosis. |
+| `service_stopping` | The owner has started draining and refuses new security mutations. |
 | `rate_limited` | client or source budget is reached; `retry_after_ms` indicates the waiting time. |
 | `owner_unavailable` | Responsible owner unavailable; no local replacement release. |
 | `route_conflict` | Conflicting topical responsibilities or impermissible path. |
@@ -280,12 +284,18 @@ ciphertext, then base64-encoded.
 AAD is the compact UTF -8- JSON -Tupel `["mynofy-rotation-v1", owner_id, stable_client_id,
 rotation_id, old_token_id, new_valid_until_unix_ms]` Clients construct this tuple themselves and
 compare the bytes returned by the service in base64-encoded form for orientation.
-`ASCII("mynofy-rotation-proof-v1") || 0x00 || aad_raw || new_public_key_raw_32 ||
-challenge_raw_32`.
+`ASCII("mynofy-rotation-proof-v1") || 0x00 || aad_raw || new_public_key_raw ||
+challenge_raw_32`. The raw replacement key is 32 bytes for Ed25519 or
+1952 bytes for ML-DSA-65.
 
 Failed commit consumes the appropriate process together with Secret/Nonce. A new attempt must
 start with a new change ID. Deadline and revocation prevent a still open commit; a completed
-commit is not rolled back. The new validity follows the owner-CFG (`key_validity_seconds` ).
+commit is not rolled back. At rotation start, the owner sets `new_valid_until` to the earlier
+of the current credential's expiry and the current time plus `rotation.key_validity_seconds`.
+The transaction's `expires_at` is the earlier of that replacement expiry and the
+start time plus `rotation.timeout_seconds`. If the current credential remains valid,
+a late commit returns a correlated `rotation_invalid` error and leaves the current
+credential and security journal sequence intact.
 Server-initiated offers are not provided; the rotation is initiated by the client.
 `rotation_in_progress` and `rotation_invalid` supplement the error codes.
 `security_storage_busy` / `security_storage_unavailable` can also prevent the commit; an already

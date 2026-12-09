@@ -3,6 +3,39 @@ use protocol::ProtobufMessage as _;
 use tokio::io::{DuplexStream, duplex};
 use tokio_tungstenite::tungstenite::protocol::Role;
 
+#[tokio::test]
+async fn blocking_io_budget_survives_cancellation_and_recovers() {
+    static LIMIT: Semaphore = Semaphore::const_new(1);
+    let (started, worker_started) = tokio::sync::oneshot::channel();
+    let (release, wait_for_release) = std::sync::mpsc::channel();
+    let handle = tokio::spawn(with_blocking_io_limit(
+        &LIMIT,
+        run_blocking_io(move || {
+            started.send(()).unwrap();
+            wait_for_release.recv().unwrap();
+        }),
+    ));
+    worker_started.await.unwrap();
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+
+    let rejected = with_blocking_io_limit(&LIMIT, connect_tcp("localhost", 443)).await;
+    assert!(rejected.unwrap_err().is::<BlockingIoBusy>());
+    release.send(()).unwrap();
+    // Taking the permit waits for the underlying job, not for its aborted future.
+    drop(
+        timeout(Duration::from_secs(2), LIMIT.acquire())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        with_blocking_io_limit(&LIMIT, run_blocking_io(|| 42))
+            .await
+            .unwrap(),
+        42
+    );
+}
+
 async fn pair() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
     let (a, b) = duplex(4096);
     let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;

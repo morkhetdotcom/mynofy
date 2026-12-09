@@ -64,7 +64,16 @@ impl Store {
             )?
             .sync_all()?;
         }
-        let meta = fs::symlink_metadata(path)?;
+        let meta = fs::symlink_metadata(path).map_err(|error| {
+            if expected_id.is_some() && error.kind() == std::io::ErrorKind::NotFound {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Bound content volume is missing; initialize a fresh target with content-init",
+                )
+            } else {
+                error
+            }
+        })?;
         if !meta.is_dir()
             || meta.uid() != rustix::process::geteuid().as_raw()
             || meta.mode() & 0o077 != 0
@@ -88,7 +97,14 @@ impl Store {
         } else {
             OFlags::CREATE | OFlags::RDWR
         };
-        let lock = open(&directory, "lock", lock_flags)?;
+        let lock = open(&directory, "lock", lock_flags).map_err(|error| {
+            if expected_id.is_some()
+                && error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT)
+            {
+                return "Bound content volume lock is missing; initialize a fresh target with content-init".into();
+            }
+            error
+        })?;
         flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
         let store = Self {
             directory,

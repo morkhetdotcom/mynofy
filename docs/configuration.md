@@ -24,6 +24,10 @@ listener paths and credentials. The [local setup](getting-started.md)
 performs these steps for a Unix socket. Network modes require matching
 certificates and trust assignments. See the [networking guide](service-network.md).
 
+Set `service.require_post_quantum: true` to require ML-DSA-65 credentials
+for client login and the strict TLS profile for network connections.
+The default is compatibility mode. [Post-quantum security](security.md#post-quantum-target-for-v100)
+
 | File | Scenario |
 | --- | --- |
 | [unix.yaml](../config/scenarios/unix.yaml) | Local Unix socket without TLS files; Linux/macOS. |

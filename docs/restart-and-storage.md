@@ -157,10 +157,18 @@ manifest, it is not a successful backup; the source remains unchanged.
 mynofy storage restore --config config.yaml --from backups/content-001
 ```
 
-Recovers content of the same `service.id`. Current security remains relevant; missing required
-identities are not created from the backup. There is no delivery-ID allocator or retained
-confirmation state. A new empty content destination folder is allowed; an existing damaged
-status is not tacitly treated as empty.
+For a new destination with `content_storage.store_id`, initialize the
+volume using the destination configuration before running restore:
+
+```sh
+mynofy content-init --config config.yaml
+mynofy storage restore --config config.yaml --from backups/content-001
+```
+
+Restore requires the same `service.id`. Keep the destination's security store
+with the required client identities. The content backup carries messages and
+their owner bindings. A damaged existing volume requires recovery from a
+consistent copy or a separate, freshly initialized destination.
 
 The restorer first writes into unreferenced topic slots and only then replaces the manifest.
 Error before this commit allows the previous content status to be used. An already increased

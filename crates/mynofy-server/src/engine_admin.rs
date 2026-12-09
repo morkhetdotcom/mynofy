@@ -11,9 +11,11 @@ impl Engine {
         }
         let now = now.max(self.last_cleanup_now);
         let changed_client = match &command {
-            AdminCommand::ClientAdd { public_key, .. } => Some(crypto::initial_client_id(
-                &crypto::decode::<32>(public_key).map_err(|_| admin_invalid())?,
-            )),
+            AdminCommand::ClientAdd { public_key, .. } => Some(
+                crypto::CredentialPublic::from_base64(public_key)
+                    .map_err(|_| admin_invalid())?
+                    .initial_client_id(),
+            ),
             AdminCommand::ClientDisable { client, .. } | AdminCommand::KeyAdd { client, .. } => {
                 Some(client.clone())
             }
@@ -34,12 +36,12 @@ impl Engine {
                     let (public, until, _) =
                         self.admin_key(public_key, valid_until.clone(), now)?;
                     Some(Client {
-                        client_id: crypto::initial_client_id(&public),
+                        client_id: public.initial_client_id(),
                         display_name: display_name.clone(),
                         disabled: false,
                         keys: vec![PublicKey {
-                            algorithm: "ed25519".into(),
-                            public_key: crypto::encode(&public),
+                            algorithm: public.algorithm().name().into(),
+                            public_key: crypto::encode(public.as_bytes()),
                             valid_until: protocol::timestamp(until)?,
                         }],
                     })
@@ -64,8 +66,8 @@ impl Engine {
                         self.admin_key(public_key, valid_until.clone(), now)?;
                     let mut value = self.security_client(client)?;
                     value.keys.push(PublicKey {
-                        algorithm: "ed25519".into(),
-                        public_key: crypto::encode(&public),
+                        algorithm: public.algorithm().name().into(),
+                        public_key: crypto::encode(public.as_bytes()),
                         valid_until: protocol::timestamp(until)?,
                     });
                     Some(value)
@@ -135,7 +137,7 @@ impl Engine {
                     return Err(admin_invalid());
                 }
                 let (public, until, token) = self.admin_key(&public_key, valid_until, now)?;
-                let client = crypto::initial_client_id(&public);
+                let client = public.initial_client_id();
                 if self.clients.contains_key(&client) {
                     return Err(ApiError::new("conflict", "Client identity already exists."));
                 }
@@ -292,9 +294,17 @@ impl Engine {
         public: &str,
         valid_until: Option<String>,
         now: u64,
-    ) -> Result<([u8; 32], u64, String)> {
-        let public = crypto::decode::<32>(public).map_err(|_| admin_invalid())?;
-        let token = crypto::token_id(&public);
+    ) -> Result<(crypto::CredentialPublic, u64, String)> {
+        let public = crypto::CredentialPublic::from_base64(public).map_err(|_| admin_invalid())?;
+        if self.config.service.require_post_quantum
+            && public.algorithm() != crypto::KeyAlgorithm::MlDsa65
+        {
+            return Err(ApiError::new(
+                "invalid_request",
+                "This owner requires ML-DSA-65 credentials.",
+            ));
+        }
+        let token = public.token_id();
         if self.keys.contains_key(&token) {
             return Err(ApiError::new(
                 "conflict",
@@ -317,8 +327,8 @@ impl Engine {
         let state = self.clients.get(client).ok_or_else(admin_not_found)?;
         let mut keys = state.key_tokens.iter().map(|token| {
             let key = &self.keys[token];
-            Ok(json!({"token_id":token,"algorithm":"ed25519",
-                "public_key":crypto::encode(&key.public),"valid_until":protocol::timestamp(key.until)?,
+            Ok(json!({"token_id":token,"algorithm":key.public.algorithm().name(),
+                "public_key":crypto::encode(key.public.as_bytes()),"valid_until":protocol::timestamp(key.until)?,
                 "expired":key.until<=now}))
         }).collect::<Result<Vec<_>>>()?;
         keys.sort_by(|a, b| a["token_id"].as_str().cmp(&b["token_id"].as_str()));
@@ -354,8 +364,8 @@ impl Engine {
         for key in self.keys.values() {
             let slot = usize::from(self.clients[&key.client].slot);
             config.clients[slot].keys.push(PublicKey {
-                algorithm: "ed25519".into(),
-                public_key: crypto::encode(&key.public),
+                algorithm: key.public.algorithm().name().into(),
+                public_key: crypto::encode(key.public.as_bytes()),
                 valid_until: protocol::timestamp(key.until)?,
             });
         }

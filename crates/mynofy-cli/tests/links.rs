@@ -294,6 +294,26 @@ async fn two_services_preserve_owner_auth_acl_pairs_and_parallel_channels() {
     )
     .await;
     assert_eq!(allowed["type"], "messages");
+    let other_message = exchange(
+        &mut direct,
+        json!({"version":1,"type":"publish","id":"other","topic":"owner/events","payload":"other topic"}),
+    )
+    .await;
+    assert_eq!(other_message["type"], "result", "{other_message}");
+    let own = exchange(
+        &mut sockets[0],
+        json!({"version":1,"type":"list_messages","id":"own"}),
+    )
+    .await;
+    let items = own["items"].as_array().unwrap();
+    assert_eq!(items.len(), 8);
+    assert!(items.iter().all(|item| item["topic"] == "shared/events"));
+    let hidden = exchange(
+        &mut sockets[0],
+        json!({"version":1,"type":"get_message","id":"hidden","message_id":other_message["message_id"]}),
+    )
+    .await;
+    assert_eq!(hidden["code"], "not_found");
     drop(direct);
     let unknown = crypto::generate_key().unwrap();
     let opts = client::ViaOptions {
@@ -1373,4 +1393,216 @@ async fn stalled_upstream_attempt_is_shared_and_does_not_block_local_client() {
     for task in tasks {
         task.abort();
     }
+}
+
+/// Replace the keys and signatures of the generated classical test PKI. The
+/// platform only needs its existing OpenSSL for building the certificate templates.
+fn pq_certificates(dir: &Path, names: &[&str]) {
+    use crypto::{CredentialKey, KeyAlgorithm::MlDsa65};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+    use x509_cert::{
+        AlgorithmIdentifier, Certificate, SubjectPublicKeyInfo,
+        certificate::Version,
+        der::{
+            Decode, Encode, Sequence,
+            asn1::{BitString, ObjectIdentifier},
+        },
+        ext::Extensions,
+        name::Name,
+        serial_number::SerialNumber,
+        time::Validity,
+    };
+    #[derive(Sequence)]
+    struct Tbs {
+        #[asn1(context_specific = "0", default = "Default::default")]
+        version: Version,
+        serial_number: SerialNumber,
+        signature: AlgorithmIdentifier,
+        issuer: Name,
+        validity: Validity,
+        subject: Name,
+        subject_public_key_info: SubjectPublicKeyInfo,
+        #[asn1(context_specific = "3", tag_mode = "EXPLICIT", optional = "true")]
+        extensions: Option<Extensions>,
+    }
+    #[derive(Sequence)]
+    struct SignedCert {
+        tbs: Tbs,
+        signature_algorithm: AlgorithmIdentifier,
+        signature: BitString,
+    }
+    fn pem(path: &Path, label: &str, data: &[u8]) {
+        let mut output = format!("-----BEGIN {label}-----\n");
+        for line in crypto::encode(data).as_bytes().chunks(64) {
+            output.push_str(std::str::from_utf8(line).unwrap());
+            output.push('\n');
+        }
+        output.push_str(&format!("-----END {label}-----\n"));
+        std::fs::write(path, output).unwrap();
+    }
+    let ca_der = MlDsa65.generate().unwrap();
+    let ca = CredentialKey::from_pkcs8(&ca_der).unwrap();
+    let algorithm = AlgorithmIdentifier {
+        oid: ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.18"),
+        parameters: None,
+    };
+    for name in std::iter::once("ca").chain(names.iter().copied()) {
+        let cert_path = dir.join(format!("{name}.crt"));
+        let template = CertificateDer::from_pem_file(&cert_path).unwrap();
+        let certificate = Certificate::from_der(template.as_ref()).unwrap();
+        let source = certificate.tbs_certificate();
+        let key_der = if name == "ca" {
+            ca_der.clone()
+        } else {
+            MlDsa65.generate().unwrap()
+        };
+        let public = CredentialKey::from_pkcs8(&key_der)
+            .unwrap()
+            .public()
+            .unwrap();
+        let mut extensions = source.extensions().cloned();
+        if let Some(extensions) = &mut extensions {
+            extensions.retain(|entry| !matches!(entry.extn_id, SKI | AKI));
+        }
+        const SKI: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.14");
+        const AKI: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.35");
+        let tbs = Tbs {
+            version: Version::V3,
+            serial_number: source.serial_number().clone(),
+            signature: algorithm.clone(),
+            issuer: source.issuer().clone(),
+            validity: *source.validity(),
+            subject: source.subject().clone(),
+            subject_public_key_info: SubjectPublicKeyInfo {
+                algorithm: algorithm.clone(),
+                subject_public_key: BitString::from_bytes(public.as_bytes()).unwrap(),
+            },
+            extensions,
+        };
+        let signature = ca.sign(&tbs.to_der().unwrap()).unwrap();
+        let certificate = SignedCert {
+            tbs,
+            signature_algorithm: algorithm.clone(),
+            signature: BitString::from_bytes(&crypto::decode::<3309>(&signature).unwrap()).unwrap(),
+        };
+        pem(&cert_path, "CERTIFICATE", &certificate.to_der().unwrap());
+        pem(&dir.join(format!("{name}.key")), "PRIVATE KEY", &key_der);
+    }
+}
+
+#[tokio::test]
+async fn post_quantum_direct_and_multihop_connections_require_hybrid_tls_and_ml_dsa() {
+    use tokio_rustls::{
+        TlsConnector,
+        rustls::{self, NamedGroup},
+    };
+    let mut c = cluster(3).await;
+    for config in &mut c.configs {
+        config.service.require_post_quantum = true;
+    }
+    assert!(transport::server_tls(&c.configs[0]).is_err());
+    let previous_cert = c.dir.join("old-edge.crt");
+    std::fs::copy(c.dir.join("edge.crt"), &previous_cert).unwrap();
+    pq_certificates(&c.dir, &["edge", "hub", "owner"]);
+    c.configs[0].service.require_post_quantum = false;
+    let mut before_listener_migration = c.configs[0].clone();
+    before_listener_migration
+        .service
+        .tls
+        .as_mut()
+        .unwrap()
+        .certificate_file = previous_cert;
+    before_listener_migration.validate().unwrap();
+    let error = transport::server_tls(&before_listener_migration).unwrap_err();
+    assert!(error.to_string().contains("ML-DSA-65 keys and signatures"));
+
+    let key = crypto::KeyAlgorithm::MlDsa65.generate().unwrap();
+    let public = crypto::CredentialKey::from_pkcs8(&key)
+        .unwrap()
+        .public()
+        .unwrap();
+    // Add a new credential to an existing identity. The old registration is
+    // deliberately retained so the strict mode has to reject it at login.
+    let owner = &mut c.configs[2];
+    let stable = owner.clients[0].client_id.clone();
+    owner.clients[0]
+        .keys
+        .push(mynofy_server::config::PublicKey {
+            algorithm: public.algorithm().name().into(),
+            public_key: crypto::encode(public.as_bytes()),
+            valid_until: "2030-01-01T00:00:00Z".into(),
+        });
+    let _tasks = start(&mut c);
+    let ca = c.dir.join("ca.crt");
+    let edge = client::connect_client(&url(&c, 0), &ca, &c.local, "edge", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        edge.get_ref()
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
+        NamedGroup::X25519MLKEM768
+    );
+    let direct = url(&c, 2);
+    let ws = client::connect_client(&direct, &ca, &key, "owner", Some(&stable))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws.get_ref()
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
+        NamedGroup::X25519MLKEM768
+    );
+    assert!(
+        client::connect_client(&direct, &ca, &c.key, "owner", Some(&stable))
+            .await
+            .is_err()
+    );
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let (roots, _, _) = mynofy_protocol::tls::trust(transport_test_certs(&ca), false).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let stream = tokio::net::TcpStream::connect(c.configs[2].service.listen.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        TlsConnector::from(std::sync::Arc::new(config))
+            .connect("owner".try_into().unwrap(), stream)
+            .await
+            .is_err()
+    );
+
+    let options = client::ViaOptions {
+        topic: "shared/events",
+        owner: "owner",
+        owner_certificate_identity: "owner",
+        owner_ca: &ca,
+    };
+    let (mut socket, welcome) =
+        client::connect_via_info(&url(&c, 0), &ca, options, &key, Some(&stable))
+            .await
+            .unwrap();
+    assert_eq!(welcome.client_id, stable);
+    let sent = exchange(&mut socket, json!({"version":1,"id":"pq","type":"publish","topic":"shared/events","payload":"authenticated"})).await;
+    assert_eq!(sent["type"], "result", "{sent}");
+}
+
+fn transport_test_certs(
+    path: &Path,
+) -> Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>> {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+    CertificateDer::pem_file_iter(path)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
 }

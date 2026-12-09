@@ -484,3 +484,100 @@ async fn embedded_listener_requires_explicit_volatile_mode_or_an_initialized_sto
     mynofy_server::initialize_security(&f.config).unwrap();
     assert!(transport::prepare(f.config.clone(), None).is_ok());
 }
+
+#[tokio::test]
+async fn ed25519_client_migrates_to_ml_dsa_without_losing_acl_or_active_content() {
+    use crypto::{CredentialKey, KeyAlgorithm::MlDsa65};
+    use mynofy_server::config::SecurityStorage;
+    if support::under_unprivileged_identity(
+        "ed25519_client_migrates_to_ml_dsa_without_losing_acl_or_active_content",
+    ) {
+        return;
+    }
+    let mut f = fixture();
+    f.config.security_storage = Some(SecurityStorage {
+        minimum_sequence: None,
+        sync: true,
+        directory: f.dir.join("security"),
+        queue_capacity: 128,
+        compact_after_records: 4096,
+    });
+    let stable = f.config.clients[0].client_id.clone();
+    let start = |config: Config| {
+        let bound = transport::bind_unix(&f.socket).unwrap();
+        tokio::spawn(support::run_unix_fixture(bound, config))
+    };
+    let server = start(f.config.clone());
+    let mut old = client::connect_unix_client(&f.socket, &f.key, "local", None)
+        .await
+        .unwrap();
+    let original = client::exchange(&mut old, &json!({
+        "version":1,"id":"orig","type":"publish","topic":"local/events","payload":"before rotation"
+    })).await.unwrap();
+    assert_eq!(original["type"], "result", "{original}");
+    let key_path = f.dir.join("pq.pk8");
+    let generated = std::process::Command::new(env!("CARGO_BIN_EXE_mynofy"))
+        .args(["keygen", "--algorithm", "ml-dsa-65", "--out"])
+        .arg(&key_path)
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let key = zeroize::Zeroizing::new(std::fs::read(&key_path).unwrap());
+    assert_eq!(
+        std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let public = CredentialKey::from_pkcs8(&key).unwrap().public().unwrap();
+    assert_eq!(public.algorithm(), MlDsa65);
+    let rotated = client::rotate_client(&mut old, &f.key, &key, "local", &stable)
+        .await
+        .unwrap();
+    assert_eq!(rotated["client_id"], stable);
+    assert_eq!(rotated["token_id"], public.token_id());
+    assert!(
+        client::connect_unix_client(&f.socket, &f.key, "local", None)
+            .await
+            .is_err()
+    );
+    let mut current = client::connect_unix_client(&f.socket, &key, "local", Some(&stable))
+        .await
+        .unwrap();
+    let reply = client::exchange(
+        &mut current,
+        &json!({
+            "version":1,"id":"owned","type":"get_message","message_id":original["message_id"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["message"]["producer_id"], stable);
+    assert_eq!(reply["message"]["payload"], "before rotation");
+    assert!(
+        client::rotate_client(&mut current, &key, &f.key, "local", &stable)
+            .await
+            .is_err()
+    );
+    drop(current);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    f.config.service.require_post_quantum = true;
+    let server = start(f.config.clone());
+    let mut current = client::connect_unix_client(&f.socket, &key, "local", Some(&stable))
+        .await
+        .unwrap();
+    let response = client::exchange(&mut current, &json!({
+        "version":1,"id":"verify","type":"publish","topic":"local/events","payload":"after restart"
+    })).await.unwrap();
+    assert_eq!(response["type"], "result", "{response}");
+    assert!(
+        client::connect_unix_client(&f.socket, &f.key, "local", Some(&stable))
+            .await
+            .is_err()
+    );
+    server.abort();
+}

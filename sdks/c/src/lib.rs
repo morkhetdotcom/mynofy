@@ -10,14 +10,21 @@ use mynofy_client::{
 };
 use std::{
     ffi::c_char,
+    future::Future,
+    ops::Deref,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    thread::{self, JoinHandle},
     time::Duration,
 };
-use tokio::{runtime::Runtime, sync::watch};
+use tokio::{
+    runtime::Runtime,
+    sync::{Semaphore, watch},
+    time::Instant,
+};
 use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -43,6 +50,9 @@ impl Failure {
         Self::new(1, message)
     }
     fn network(e: protocol::BoxError, unknown: bool) -> Self {
+        if e.is::<client::BlockingIoBusy>() {
+            return Self::new(2, e.to_string());
+        }
         let rotation = e.downcast_ref::<client::RotationError>();
         if let Some(error) = rotation.and_then(|r| r.broker.as_ref()) {
             return Self {
@@ -76,18 +86,20 @@ impl Failure {
 }
 pub struct Key {
     der: Zeroizing<Vec<u8>>,
-    public: [u8; 32],
+    public: client::crypto::CredentialPublic,
     token: String,
     id: String,
 }
 impl Key {
     fn parse(der: &[u8]) -> Result<Self> {
-        let public = client::crypto::public_key(der).map_err(Failure::invalid_display)?;
+        let public = client::crypto::CredentialKey::from_pkcs8(der)
+            .and_then(|key| key.public())
+            .map_err(Failure::invalid_display)?;
         Ok(Self {
             der: Zeroizing::new(der.to_vec()),
+            token: public.token_id(),
+            id: public.initial_client_id(),
             public,
-            token: client::crypto::token_id(&public),
-            id: client::crypto::initial_client_id(&public),
         })
     }
 }
@@ -269,27 +281,157 @@ pub struct Client {
     owner: String,
     welcome: pb::AuthWelcome,
     timeout: Duration,
-    runtime: Arc<Runtime>,
+    runtime: Arc<IoRuntime>,
 }
-fn runtime() -> Result<Arc<Runtime>> {
-    static RUNTIME: OnceLock<Mutex<Weak<Runtime>>> = OnceLock::new();
-    let mut slot = RUNTIME
-        .get_or_init(|| Mutex::new(Weak::new()))
-        .lock()
-        .map_err(|_| Failure::new(6, "runtime registry poisoned"))?;
-    if let Some(runtime) = slot.upgrade() {
-        return Ok(runtime);
-    }
-    let runtime = Arc::new(
+struct IoRuntime {
+    runtime: Option<Runtime>,
+    registry: &'static RuntimeRegistry,
+}
+
+const MAX_BLOCKING_IO: usize = 4;
+
+impl IoRuntime {
+    fn new(registry: &'static RuntimeRegistry) -> Result<Self> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(MAX_BLOCKING_IO)
             .thread_name("mynofy-c-io")
             .enable_all()
             .build()
-            .map_err(|e| Failure::new(6, e.to_string()))?,
-    );
-    *slot = Arc::downgrade(&runtime);
-    Ok(runtime)
+            .map(|runtime| Self {
+                runtime: Some(runtime),
+                registry,
+            })
+            .map_err(|e| Failure::new(6, e.to_string()))
+    }
+
+    fn connect_before<T>(
+        &self,
+        deadline: Instant,
+        work: impl Future<Output = std::result::Result<T, protocol::BoxError>>,
+    ) -> Result<T> {
+        let timed_out = || Failure::new(8, "connection/authentication timed out");
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        let work = client::with_blocking_io_limit(&self.registry.blocking_io, work);
+        self.block_on(async { tokio::time::timeout_at(deadline, work).await })
+            .map_err(|_| timed_out())
+            .and_then(|result| result.map_err(|e| Failure::network(e, false)))
+    }
+}
+
+impl Deref for IoRuntime {
+    type Target = Runtime;
+
+    fn deref(&self) -> &Runtime {
+        self.runtime
+            .as_ref()
+            .expect("runtime is present until drop")
+    }
+}
+
+impl Drop for IoRuntime {
+    fn drop(&mut self) {
+        let runtime = self.runtime.take().expect("runtime is present until drop");
+        // Keep the expired weak reference in the registry until the teardown
+        // path is installed. No other caller can create a competing runtime.
+        let next = if self.registry.has_blocking_work() {
+            RuntimeState::retire(runtime)
+        } else {
+            drop(runtime);
+            RuntimeState::Idle
+        };
+        *self
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next;
+    }
+}
+
+enum RuntimeState {
+    Idle,
+    Live(Weak<IoRuntime>),
+    Joining(JoinHandle<()>),
+    Deferred(Box<Runtime>),
+}
+
+impl RuntimeState {
+    fn retire(runtime: Runtime) -> Self {
+        // Keep ownership on spawn failure so connect can still return on time.
+        let runtime = Arc::new(Mutex::new(Some(runtime)));
+        let background = Arc::clone(&runtime);
+        match thread::Builder::new()
+            .name("mynofy-c-shutdown".into())
+            .spawn(move || {
+                let runtime = background.lock().unwrap().take();
+                drop(runtime);
+            }) {
+            Ok(shutdown) => Self::Joining(shutdown),
+            Err(_) => Self::Deferred(Box::new(runtime.lock().unwrap().take().unwrap())),
+        }
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Idle => Ok(()),
+            Self::Joining(shutdown) => shutdown
+                .join()
+                .map_err(|_| Failure::new(6, "runtime shutdown failed")),
+            Self::Deferred(runtime) => {
+                drop(runtime);
+                Ok(())
+            }
+            Self::Live(_) => unreachable!("live runtimes must publish their own shutdown state"),
+        }
+    }
+}
+
+struct RuntimeRegistry {
+    state: Mutex<RuntimeState>,
+    blocking_io: Semaphore,
+}
+
+static RUNTIME: RuntimeRegistry = RuntimeRegistry::new();
+
+impl RuntimeRegistry {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(RuntimeState::Idle),
+            blocking_io: Semaphore::const_new(MAX_BLOCKING_IO),
+        }
+    }
+
+    fn has_blocking_work(&self) -> bool {
+        self.blocking_io.available_permits() != MAX_BLOCKING_IO
+    }
+
+    fn acquire(&'static self) -> Result<Arc<IoRuntime>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = || Failure::new(2, "previous connection runtime is still shutting down");
+        match &*state {
+            RuntimeState::Live(runtime) => return runtime.upgrade().ok_or_else(busy),
+            RuntimeState::Joining(shutdown) if !shutdown.is_finished() => return Err(busy()),
+            RuntimeState::Deferred(_) if self.has_blocking_work() => return Err(busy()),
+            _ => {}
+        }
+        state.finish()?;
+        let runtime = Arc::new(IoRuntime::new(self)?);
+        *state = RuntimeState::Live(Arc::downgrade(&runtime));
+        Ok(runtime)
+    }
+
+    fn shutdown(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, RuntimeState::Live(_)) {
+            return Err(Failure::new(
+                2,
+                "free all clients and finish connecting before shutdown",
+            ));
+        }
+        state.finish()
+    }
 }
 impl Client {
     fn close(&self) {
@@ -476,6 +618,24 @@ pub unsafe extern "C" fn mynofy_key_generate(out: *mut *mut Key, error: *mut abi
     })
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn mynofy_key_generate_algorithm(
+    algorithm: *const std::ffi::c_char,
+    out: *mut *mut Key,
+    error: *mut abi::Error,
+) -> i32 {
+    boundary(error, || {
+        // SAFETY: bounded C string and writable out-pointer contract.
+        unsafe { abi::output(out, std::ptr::null_mut()) }?;
+        let name = unsafe { abi::required(algorithm, 32) }?;
+        let algorithm = name
+            .parse::<client::crypto::KeyAlgorithm>()
+            .map_err(Failure::invalid_display)?;
+        let der = algorithm.generate().map_err(Failure::invalid_display)?;
+        let key = Key::parse(&der)?;
+        unsafe { abi::output(out, Box::into_raw(Box::new(key))) }
+    })
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mynofy_key_parse(
     data: *const u8,
     len: usize,
@@ -507,7 +667,7 @@ pub unsafe extern "C" fn mynofy_key_public(key: *const Key) -> Bytes {
             Bytes::default()
         } else {
             // SAFETY: live handle contract.
-            Bytes::new(unsafe { &(*key).public })
+            Bytes::new(unsafe { (*key).public.as_bytes() })
         }
     })
 }
@@ -557,13 +717,11 @@ pub unsafe extern "C" fn mynofy_connect(
         }
         let config = *unsafe { abi::reference(config) }?;
         let o = unsafe { Options::parse(config) }?;
+        let deadline = Instant::now() + o.timeout;
         let source = unsafe { abi::reference(config.key) }?;
         let key = Key::parse(&source.der)?;
-        let rt = runtime()?;
-        let (socket, welcome) = rt
-            .block_on(async { tokio::time::timeout(o.timeout, Socket::connect(&o, &key)).await })
-            .map_err(|_| Failure::new(8, "connection/authentication timed out"))?
-            .map_err(|e| Failure::network(e, false))?;
+        let rt = RUNTIME.acquire()?;
+        let (socket, welcome) = rt.connect_before(deadline, Socket::connect(&o, &key))?;
         let (cancellation, _) = watch::channel(false);
         let c = Client {
             state: Mutex::new(State {
@@ -639,6 +797,11 @@ pub unsafe extern "C" fn mynofy_client_free(client: *mut Client) {
             drop(c);
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mynofy_shutdown(error: *mut abi::Error) -> i32 {
+    boundary(error, || RUNTIME.shutdown())
 }
 
 #[unsafe(no_mangle)]

@@ -34,7 +34,7 @@ struct Topic {
 }
 struct Credential {
     client: String,
-    public: [u8; 32],
+    public: crypto::CredentialPublic,
     until: u64,
 }
 struct Challenge {
@@ -303,7 +303,7 @@ impl Engine {
             own.insert(c.client_id.clone(), OrderedIndex::new());
             for key in &c.keys {
                 let (public, until) = crate::config::read_public(key)?;
-                let token = crypto::token_id(&public);
+                let token = public.token_id();
                 clients
                     .get_mut(&c.client_id)
                     .unwrap()
@@ -746,7 +746,7 @@ impl Engine {
             return Ok(());
         };
         let client = key.client.clone();
-        let public_key = crypto::encode(&key.public);
+        let public_key = crypto::encode(key.public.as_bytes());
         let permit = self.security_reserve()?;
         let mut candidate = self.security_client(&client)?;
         candidate.keys.retain(|key| key.public_key != public_key);
@@ -1298,7 +1298,11 @@ impl Engine {
         let key = self
             .keys
             .get(&token)
-            .filter(|k| k.until > now)
+            .filter(|k| {
+                k.until > now
+                    && (!self.config.service.require_post_quantum
+                        || k.public.algorithm() == crypto::KeyAlgorithm::MlDsa65)
+            })
             .ok_or_else(ApiError::unauthorized)?;
         let revision = self
             .clients
@@ -1353,10 +1357,9 @@ impl Engine {
         {
             return Err(ApiError::unauthorized());
         }
-        crypto::verify(
-            &key.public,
-            &crypto::auth_bytes(&c.nonce, &key.public, &self.config.service.id),
-            &crypto::decode(&signature).map_err(|_| ApiError::unauthorized())?,
+        key.public.verify(
+            &crypto::auth_bytes(&c.nonce, key.public.as_bytes(), &self.config.service.id),
+            &signature,
         )?;
         self.clients
             .get_mut(&key.client)
@@ -2022,10 +2025,12 @@ impl Engine {
         }
         c.rotation_attempts.push(now);
         let key = self.keys.get(token).ok_or_else(ApiError::unauthorized)?;
+        let new_until = now
+            .saturating_add(self.config.rotation.key_validity_seconds * 1000)
+            .min(key.until);
         let until = now
             .saturating_add(self.config.rotation.timeout_seconds * 1000)
-            .min(key.until);
-        let new_until = now.saturating_add(self.config.rotation.key_validity_seconds * 1000);
+            .min(new_until);
         let rid = crypto::encode(&crypto::random::<24>()?);
         self.rotation_expiry.insert((until, client.into()));
         self.rotations.insert(
@@ -2101,7 +2106,10 @@ impl Engine {
             ));
         }
         let r = self.take_rotation(client).ok_or_else(ApiError::internal)?;
-        if r.until <= now || token != r.old_token || revision != r.revision {
+        if r.until <= now || r.new_until <= now {
+            return Err(ApiError::new("rotation_invalid", "Rotation has expired."));
+        }
+        if token != r.old_token || revision != r.revision {
             return Err(ApiError::unauthorized());
         }
         let aad = rotation_aad(
@@ -2112,29 +2120,35 @@ impl Engine {
             r.new_until,
         );
         let secret = r.secret.as_ref().ok_or_else(ApiError::invalid)?;
-        let public = crypto::decrypt_rotation(secret, r.nonce, &aad, encrypted)?;
-        let token = crypto::token_id(&public);
+        let public = crypto::decrypt_credential_rotation(secret, r.nonce, &aad, encrypted)?;
+        let old_key = &self
+            .keys
+            .get(&r.old_token)
+            .ok_or_else(ApiError::unauthorized)?
+            .public;
+        if old_key.algorithm() == crypto::KeyAlgorithm::MlDsa65
+            && public.algorithm() == crypto::KeyAlgorithm::Ed25519
+        {
+            return Err(ApiError::new(
+                "invalid_request",
+                "Post-quantum credentials cannot rotate to Ed25519.",
+            ));
+        }
+        let token = public.token_id();
         if self.keys.contains_key(&token) {
             return Err(ApiError::invalid());
         }
-        crypto::verify(
-            &public,
-            &rotation_proof_bytes(&aad, &public, &r.challenge),
-            &crypto::decode(signature).map_err(|_| ApiError::unauthorized())?,
+        public.verify(
+            &rotation_proof_bytes(&aad, public.as_bytes(), &r.challenge),
+            signature,
         )?;
         let permit = self.security_reserve()?;
         let mut candidate = self.security_client(client)?;
-        let old_public = crypto::encode(
-            &self
-                .keys
-                .get(&r.old_token)
-                .ok_or_else(ApiError::unauthorized)?
-                .public,
-        );
+        let old_public = crypto::encode(old_key.as_bytes());
         candidate.keys.retain(|key| key.public_key != old_public);
         candidate.keys.push(crate::config::PublicKey {
-            algorithm: "ed25519".into(),
-            public_key: crypto::encode(&public),
+            algorithm: public.algorithm().name().into(),
+            public_key: crypto::encode(public.as_bytes()),
             valid_until: protocol::timestamp(r.new_until)?,
         });
         self.security_check(&crate::security::Change::Client { value: candidate })?;

@@ -22,7 +22,7 @@ Client ── Unix socket or WSS ── Edge ── mTLS/WSS ── Hub ── m
 
 1. **Client ingress.** The client connects to a local Unix socket or a WSS endpoint. Direct connections use the API at that service. A proxied connection requests a route to the configured owner using a topic.
 2. **Service links.** Neighboring services authenticate with CA-based mTLS. Each service has at most one configured upstream and can accept explicitly approved incoming peers. Multiple logical channels share a peer WebSocket.
-3. **Owner channel.** Inside the forwarded channel, the client establishes a separate TLS connection that terminates at the final owner. Proxies forward encrypted bytes. The owner authenticates the client's Ed25519 proof itself; peer identity is never a substitute for client registration.
+3. **Owner channel.** Inside the forwarded channel, the client establishes a separate TLS connection that terminates at the final owner. Proxies forward encrypted bytes. The owner verifies the registered client's ML-DSA-65 or Ed25519 proof. Owners using the strict profile require ML-DSA-65. [Post-quantum security](security.md#post-quantum-target-for-v100)
 4. **Application protocol.** Publish, poll, permissions, producer queries, and client-initiated key rotation run on the authenticated owner session. Agent task IDs and workflow meanings sit above this protocol.
 
 The ingress CA authenticates the entry service. The owner CA and certificate name authenticate the remote endpoint. The expected logical owner ID is checked separately. These trust anchors may be different.
@@ -49,7 +49,13 @@ This is a configuration excerpt, not a complete runnable configuration. The next
 
 Routes carry an expiry and a bounded hop count. Cycles, owner conflicts, invalid peer identities, and expired routes are rejected. The configured hop limit is 1–16. The service never takes over ownership when an upstream disappears.
 
-**Important:** a peer's allowed topic list controls route discovery and channel opening. Once a client has an encrypted session to an owner, that owner's ACLs control all commands inside it. The proxy cannot inspect hidden commands or act as a second per-topic authorization layer for that session.
+A peer's topic allowlist controls route discovery and channel opening. Inside the
+encrypted channel, the owner enforces both its ACL and the topic negotiated at
+channel opening. A tunneled `publish`, `poll` or `get_permissions` for another topic
+returns `forbidden`, as does `list_messages` with an explicit different topic.
+An unfiltered `list_messages` is scoped to the tunnel topic, and `get_message`
+treats an out-of-scope message as `not_found`. Open a separate tunnel for each
+topic, even when those topics have the same owner.
 
 ## Run a three-service chain
 

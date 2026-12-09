@@ -89,23 +89,24 @@ pub fn server_tls(config: &Config) -> std::result::Result<Arc<rustls::ServerConf
         .as_ref()
         .ok_or("TCP listener requires TLS configuration")?;
     let chain = certs(&tls.certificate_file)?;
+    let required = config.service.require_post_quantum;
     let key = rustls::pki_types::PrivateKeyDer::from_pem_file(&tls.private_key_file)?;
-    let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?;
-    let builder = if let Some(ca) = tls.peer_ca_file.as_ref() {
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in certs(ca)? {
-            roots.add(cert)?;
-        }
+    let (peer_roots, provider, strict) = if let Some(ca) = &tls.peer_ca_file {
+        let (roots, provider, strict) = protocol::tls::trust_file(ca, required)?;
+        (Some(roots), provider, strict)
+    } else {
+        (None, protocol::tls::provider(required)?, required)
+    };
+    if strict {
+        protocol::tls::require_ml_dsa_chain(&chain)?;
+    }
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let builder = if let Some(roots) = peer_roots {
         builder.with_client_cert_verifier(
-            rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-            )
-            .allow_unauthenticated()
-            .build()?,
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .allow_unauthenticated()
+                .build()?,
         )
     } else {
         builder.with_no_client_auth()
@@ -576,7 +577,11 @@ pub(crate) async fn websocket_connection<S: AsyncRead + AsyncWrite + Unpin + Sen
         match message {
             Message::Binary(raw) => {
                 let decode = || {
-                    if !is_authed && raw.len() > 1024 {
+                    if !is_authed
+                        && raw.len() > 1024
+                        && (raw.len() > 5 * 1024
+                            || !protocol::correlation::is_auth_proof(raw.clone()))
+                    {
                         None
                     } else {
                         protocol::pb::Frame::decode(raw.as_ref()).ok()

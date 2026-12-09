@@ -603,7 +603,7 @@ async fn journal_crash_recovery(sync: bool) {
         f: &Fixture,
         child: &mut tokio::process::Child,
         phase: &str,
-        ready: bool,
+        starting: bool,
         mut predicate: impl FnMut(&Value) -> bool,
     ) {
         let mut last = String::from("no status received");
@@ -612,31 +612,39 @@ async fn journal_crash_recovery(sync: bool) {
                 if let Some(exit) = child.try_wait().unwrap() {
                     return Err(format!("server exited: {exit}"));
                 }
-                match admin::request(&f.admin, A::Status {}).await {
-                    Ok(reply) => {
-                        if reply["ok"] != true {
-                            return Err(format!("status rejected: {reply}"));
+                if starting
+                    && !(support::unix_socket_ready(&f.admin)
+                        && support::unix_socket_ready(&f.data))
+                {
+                    // A bound socket can be visible before the service sets mode 0600.
+                    last = String::from("waiting for both Unix sockets to reach mode 0600");
+                } else {
+                    match admin::request(&f.admin, A::Status {}).await {
+                        Ok(reply) => {
+                            if reply["ok"] != true {
+                                return Err(format!("status rejected: {reply}"));
+                            }
+                            last = reply.to_string();
+                            if predicate(&reply["result"]) {
+                                return Ok(());
+                            }
                         }
-                        last = reply.to_string();
-                        if predicate(&reply["result"]) {
-                            return Ok(());
+                        // Only startup may precede bind/listen. Never retry mutations or
+                        // hide resets, rate-limit rejections or malformed responses.
+                        Err(error)
+                            if starting
+                                && error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                    matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::NotFound
+                                            | std::io::ErrorKind::ConnectionRefused
+                                    )
+                                }) =>
+                        {
+                            last = error.to_string();
                         }
+                        Err(error) => return Err(format!("status failed: {error}")),
                     }
-                    // Only startup may precede bind/listen. Never retry mutations or
-                    // hide resets, rate-limit rejections or malformed responses.
-                    Err(error)
-                        if ready
-                            && error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                                matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::NotFound
-                                        | std::io::ErrorKind::ConnectionRefused
-                                )
-                            }) =>
-                    {
-                        last = error.to_string();
-                    }
-                    Err(error) => return Err(format!("status failed: {error}")),
                 }
                 // Admin admission refills at 10/s (burst 20). Stay below that
                 // sustained rate even when journal fsync takes several seconds.
@@ -989,6 +997,153 @@ async fn synchronous_security_reports_failed_sync_without_blocking_reads_or_roll
     .await;
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn expired_replacement_keeps_old_key_and_security_sequence_across_restart() {
+    use mynofy_protocol::{parse_time, timestamp};
+    use std::time::Duration;
+
+    if support::under_unprivileged_identity(
+        "expired_replacement_keeps_old_key_and_security_sequence_across_restart",
+    ) {
+        return;
+    }
+    let mut f = fixture();
+    f.config.rotation.key_validity_seconds = 3;
+    f.config.security_storage = Some(mynofy_server::config::SecurityStorage {
+        minimum_sequence: None,
+        sync: true,
+        directory: f.dir.join("security"),
+        queue_capacity: 8,
+        compact_after_records: 64,
+    });
+    mynofy_server::initialize_security(&f.config).unwrap();
+    let start = || {
+        let mut prepared = transport::prepare(f.config.clone(), None).unwrap();
+        prepared.bind_admin().unwrap();
+        let listener = transport::bind_unix(&f.data).unwrap();
+        let (stop, ending) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(transport::run_unix_prepared_until(
+            listener,
+            prepared,
+            async move { ending.await.map_err(std::io::Error::other) },
+        ));
+        (stop, task)
+    };
+    let (stop, server) = start();
+    let old_key = crypto::generate_key().unwrap();
+    let old_public = crypto::public_key(&old_key).unwrap();
+    let old_token = crypto::token_id(&old_public);
+    let client = crypto::initial_client_id(&old_public);
+    let valid_until = timestamp(transport::now_ms() + 600_000).unwrap();
+    call(
+        &f,
+        A::ClientAdd {
+            public_key: crypto::encode(&old_public),
+            valid_until: Some(valid_until.clone()),
+            display_name: None,
+        },
+    )
+    .await;
+    let replacement = crypto::KeyAlgorithm::MlDsa65.generate().unwrap();
+    let new_key = crypto::CredentialKey::from_pkcs8(&replacement).unwrap();
+    let new_public = new_key.public().unwrap();
+    let mut ws = mynofy_client::connect_unix_client(&f.data, &old_key, "local", Some(&client))
+        .await
+        .unwrap();
+    let offer = mynofy_client::exchange(
+        &mut ws,
+        &json!({"version":1,"type":"rotation_start","id":"start"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(offer["type"], "rotation_offer", "{offer}");
+    let rid = offer["rotation_id"].as_str().unwrap();
+    let new_until = parse_time(offer["new_valid_until"].as_str().unwrap()).unwrap();
+    assert_eq!(offer["expires_at"], offer["new_valid_until"]);
+    assert!(new_until < parse_time(&valid_until).unwrap());
+    let secret = zeroize::Zeroizing::new(crypto::random::<32>().unwrap());
+    let ready = mynofy_client::exchange(
+        &mut ws,
+        &json!({"version":1,"type":"rotation_confirm","id":"confirm","rotation_id":rid,
+                "shared_secret":crypto::encode(secret.as_ref())}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ready["type"], "rotation_ready", "{ready}");
+    assert_eq!(ready["expires_at"], offer["expires_at"]);
+    let aad = crypto::rotation_aad("local", &client, rid, &old_token, new_until);
+    let nonce = crypto::decode(ready["nonce"].as_str().unwrap()).unwrap();
+    let challenge = crypto::decode(ready["challenge"].as_str().unwrap()).unwrap();
+    let encrypted = crypto::encrypt_rotation(&secret, nonce, &aad, new_public.as_bytes()).unwrap();
+    let signature = new_key
+        .sign(&crypto::rotation_proof_bytes(
+            &aad,
+            new_public.as_bytes(),
+            &challenge,
+        ))
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(
+        new_until.saturating_sub(transport::now_ms()) + 25,
+    ))
+    .await;
+    let reply = mynofy_client::exchange(
+        &mut ws,
+        &json!({"version":1,"type":"rotation_commit","id":"late-commit","rotation_id":rid,
+                "encrypted_public_key":encrypted,"signature":signature}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["request_id"], "late-commit");
+    assert_eq!(reply["code"], "rotation_invalid", "{reply}");
+    let catalog = json!({"version":1,"type":"get_catalog","id":"catalog","name":"mynofy","catalog_version":1});
+    assert_eq!(
+        mynofy_client::exchange(&mut ws, &catalog).await.unwrap()["type"],
+        "catalog"
+    );
+    let live_status = call(&f, A::Status {}).await;
+    assert_eq!(live_status["security_storage"]["submitted_sequence"], 1);
+    assert_eq!(live_status["security_storage"]["durable_sequence"], 1);
+    drop(ws);
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let (stop, restarted) = start();
+    let mut ws = mynofy_client::connect_unix_client(&f.data, &old_key, "local", Some(&client))
+        .await
+        .unwrap();
+    assert_eq!(
+        mynofy_client::exchange(&mut ws, &catalog).await.unwrap()["type"],
+        "catalog"
+    );
+    let registered = call(
+        &f,
+        A::ClientGet {
+            client: client.clone(),
+        },
+    )
+    .await;
+    assert_eq!(registered["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(registered["keys"][0]["token_id"], old_token);
+    assert_eq!(registered["keys"][0]["valid_until"], valid_until);
+    let status = call(&f, A::Status {}).await;
+    assert_eq!(status["security_storage"]["submitted_sequence"], 1);
+    assert_eq!(status["security_storage"]["durable_sequence"], 1);
+    assert_eq!(status["security_storage"]["snapshot_sequence"], 1);
+    assert_eq!(status["restart_counter"], 2);
+    drop(ws);
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), restarted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

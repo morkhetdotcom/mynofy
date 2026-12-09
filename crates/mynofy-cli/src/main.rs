@@ -103,7 +103,7 @@ async fn run(args: Vec<String>, drain: Option<&DrainSignal>) -> Result<(), BoxEr
     let allowed: &[&str] = match cmd.as_str() {
         "serve" | "check-config" | "security-init" | "content-init" => &["--config"],
         "config-convert" => &["--config", "--out"],
-        "keygen" => &["--out"],
+        "keygen" => &["--out", "--algorithm"],
         "adapter" => &[
             "--url",
             "--ca",
@@ -151,6 +151,7 @@ async fn run(args: Vec<String>, drain: Option<&DrainSignal>) -> Result<(), BoxEr
             "--owner-name",
             "--client-id",
             "--new-key",
+            "--algorithm",
         ],
         _ => &[],
     };
@@ -226,12 +227,17 @@ async fn run(args: Vec<String>, drain: Option<&DrainSignal>) -> Result<(), BoxEr
         }
         "keygen" => {
             let path = Path::new(required("--out")?);
-            let key = zeroize::Zeroizing::new(crypto::generate_key()?);
-            let public = crypto::public_key(&key)?;
+            let algorithm = flags
+                .get("--algorithm")
+                .map(String::as_str)
+                .unwrap_or("ed25519")
+                .parse::<crypto::KeyAlgorithm>()?;
+            let key = algorithm.generate()?;
+            let public = crypto::CredentialKey::from_pkcs8(&key)?.public()?;
             write_private_file(path, &key)?;
             println!(
                 "{}",
-                serde_json::json!({"client_id":crypto::initial_client_id(&public),"token_id":crypto::token_id(&public),"algorithm":"ed25519","public_key":crypto::encode(&public)})
+                serde_json::json!({"client_id":public.initial_client_id(),"token_id":public.token_id(),"algorithm":algorithm.name(),"public_key":crypto::encode(public.as_bytes())})
             );
         }
         "client" | "rotate" | "adapter" => {
@@ -305,7 +311,7 @@ async fn run(args: Vec<String>, drain: Option<&DrainSignal>) -> Result<(), BoxEr
             }
         }
         "help" | "--help" => println!(
-            "Global Unix options: --run-as-uid UID --run-as-gid GID (required when privileged)\nmynofy admin help\nmynofy storage help\nmynofy security-init --config FILE\nmynofy content-init --config FILE\nmynofy serve --config FILE\nmynofy check-config --config FILE\nmynofy config-convert --config FILE --out NEW.yaml\nmynofy keygen --out CLIENT.pk8\nmynofy mcp --socket PATH --key CLIENT.pk8 --owner ID [--checkpoint FILE]\nmynofy mcp --url wss://HOST:PORT --ca CA.pem --key CLIENT.pk8 --owner ID [--checkpoint FILE]\nmynofy client --url wss://HOST:PORT --ca CA.pem --key CLIENT.pk8 --owner ID [--client-id STABLE_ID] [--progress FILE]\nmynofy rotate --url wss://HOST:PORT --ca CA.pem --key OLD.pk8 --new-key NEW.pk8 --owner ID [--client-id STABLE_ID]\nmynofy client --socket PATH --key CLIENT.pk8 --owner ID [--client-id STABLE_ID] [--progress FILE]\nmynofy rotate --socket PATH --key OLD.pk8 --new-key NEW.pk8 --owner ID [--client-id STABLE_ID]\nFor remote owners add --via-topic TOPIC --owner-ca OWNER_CA.pem [--owner-name OWNER_DNS]; --ca verifies the proxy, --owner-ca the end-to-end owner.\nThe client reads JSONL requests from stdin and writes JSONL responses to stdout."
+            "Global Unix options: --run-as-uid UID --run-as-gid GID (required when privileged)\nmynofy admin help\nmynofy storage help\nmynofy security-init --config FILE\nmynofy content-init --config FILE\nmynofy serve --config FILE\nmynofy check-config --config FILE\nmynofy config-convert --config FILE --out NEW.yaml\nmynofy keygen --out CLIENT.pk8 [--algorithm ed25519|ml-dsa-65]\nmynofy mcp --socket PATH --key CLIENT.pk8 --owner ID [--checkpoint FILE]\nmynofy mcp --url wss://HOST:PORT --ca CA.pem --key CLIENT.pk8 --owner ID [--checkpoint FILE]\nmynofy client --url wss://HOST:PORT --ca CA.pem --key CLIENT.pk8 --owner ID [--client-id STABLE_ID] [--progress FILE]\nmynofy rotate --url wss://HOST:PORT --ca CA.pem --key OLD.pk8 --new-key NEW.pk8 --owner ID [--client-id STABLE_ID] [--algorithm ed25519|ml-dsa-65]\nmynofy client --socket PATH --key CLIENT.pk8 --owner ID [--client-id STABLE_ID] [--progress FILE]\nmynofy rotate --socket PATH --key OLD.pk8 --new-key NEW.pk8 --owner ID [--client-id STABLE_ID] [--algorithm ed25519|ml-dsa-65]\nFor remote owners add --via-topic TOPIC --owner-ca OWNER_CA.pem [--owner-name OWNER_DNS]; --ca verifies the proxy, --owner-ca the end-to-end owner.\nThe client reads JSONL requests from stdin and writes JSONL responses to stdout."
         ),
         _ => return Err("Unknown command; run mynofy help".into()),
     }
@@ -323,21 +329,36 @@ async fn client_command<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
         let rules = std::fs::read_to_string(flags.get("--rules").ok_or("Missing --rules")?)?;
         let rules: client::adapter::AdapterConfig =
             serde_json::from_value(mynofy_protocol::strict_json(&rules)?)?;
-        let participant = flags
-            .get("--client-id")
-            .cloned()
-            .unwrap_or(crypto::initial_client_id(&crypto::public_key(key)?));
+        let participant = flags.get("--client-id").cloned().unwrap_or(
+            crypto::CredentialKey::from_pkcs8(key)?
+                .public()?
+                .initial_client_id(),
+        );
         tokio::select! {result=client::adapter::run(ws,rules,&participant)=>result?,result=shutdown()=>result?,}
     } else if cmd == "rotate" {
-        let new = zeroize::Zeroizing::new(crypto::generate_key()?);
+        let current_algorithm = crypto::CredentialKey::from_pkcs8(key)?
+            .public()?
+            .algorithm();
+        let algorithm = flags
+            .get("--algorithm")
+            .map(|name| name.parse::<crypto::KeyAlgorithm>())
+            .transpose()?
+            .unwrap_or(current_algorithm);
+        if current_algorithm == crypto::KeyAlgorithm::MlDsa65
+            && algorithm == crypto::KeyAlgorithm::Ed25519
+        {
+            return Err("ML-DSA-65 credentials cannot rotate to Ed25519".into());
+        }
+        let new = algorithm.generate()?;
         write_private_file(
             Path::new(flags.get("--new-key").ok_or("Missing --new-key")?),
             &new,
         )?;
-        let client = flags
-            .get("--client-id")
-            .cloned()
-            .unwrap_or(crypto::initial_client_id(&crypto::public_key(key)?));
+        let client = flags.get("--client-id").cloned().unwrap_or(
+            crypto::CredentialKey::from_pkcs8(key)?
+                .public()?
+                .initial_client_id(),
+        );
         let done = client::rotate_client(
             &mut ws,
             key,

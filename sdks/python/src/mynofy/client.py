@@ -12,6 +12,8 @@ import stat
 import sys
 from urllib.parse import urlsplit
 
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
 from google.protobuf.message import DecodeError
 from websockets.asyncio.client import connect, unix_connect
 from websockets.exceptions import ConnectionClosed
@@ -118,6 +120,85 @@ def _validate_boot_id(value: str | None) -> str | None:
     return value
 
 
+_ML_DSA_65 = x509.ObjectIdentifier('2.16.840.1.101.3.4.3.18')
+_CA_BEGIN = b'-----BEGIN CERTIFICATE-----'
+_CA_END = b'-----END CERTIFICATE-----'
+_MAX_CA_FILE_BYTES = 1024 * 1024
+
+
+def _read_ca_file(path):
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError('CA file must be a regular file')
+    with path.open('rb') as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError('CA file must be a regular file')
+        if metadata.st_size > _MAX_CA_FILE_BYTES:
+            raise ValueError('CA file exceeds the 1 MiB limit')
+        pem = source.read(_MAX_CA_FILE_BYTES + 1)
+    if len(pem) > _MAX_CA_FILE_BYTES:
+        raise ValueError('CA file exceeds the 1 MiB limit')
+    return pem
+
+
+def _ca_certificates(pem):
+    begin = end = 0
+    lines = pem.split(b'\n')
+    for line in lines:
+        line = line.removesuffix(b'\r')
+        for marker in (_CA_BEGIN, _CA_END):
+            if marker in line:
+                if line != marker:
+                    raise ValueError('Malformed CA certificate PEM boundary')
+                if marker == _CA_BEGIN:
+                    begin += 1
+                else:
+                    end += 1
+    if not begin or begin != end:
+        raise ValueError('Missing or malformed CA certificate PEM block')
+    # Cryptography may interpret a blank line in the body as a header
+    # separator. Match Go and Rust by removing blank lines before decoding.
+    roots = x509.load_pem_x509_certificates(b'\n'.join(line for line in lines if line.strip(b' \t\r')))
+    if len(roots) != begin:
+        raise ValueError('Malformed CA certificate PEM block')
+    return roots
+
+
+def _wss_context(ca_file):
+    if ca_file is None:
+        context = ssl.create_default_context()
+        strict = False
+    else:
+        try:
+            pem = _read_ca_file(Path(ca_file))
+            roots = _ca_certificates(pem)
+        except ValueError as error:
+            raise ValueError(f'Cannot load CA file {ca_file}: {error}') from error
+        pq = sum(cert.public_key_algorithm_oid == _ML_DSA_65 for cert in roots)
+        strict = pq > 0
+        if strict:
+            if pq != len(roots):
+                raise ValueError('Post-quantum TLS requires an ML-DSA-65-only trust bundle')
+            if ssl.OPENSSL_VERSION_INFO < (3, 5) or not hasattr(ssl.SSLContext, 'set_groups'):
+                raise ValueError('Strict post-quantum TLS needs Python 3.15 with OpenSSL 3.5+ or the mynofy CLI')
+        # Give OpenSSL the same certificates used for profile selection.
+        trusted_der = b''.join(cert.public_bytes(Encoding.DER) for cert in roots)
+        context = ssl.create_default_context(cadata=trusted_der)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    if strict:
+        context.set_groups('X25519MLKEM768')
+        context.verify_flags &= ~getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0)
+    return context, strict
+
+
+def _check_pq_chain(ws):
+    ssl_object = ws.transport.get_extra_info('ssl_object')
+    chain = [x509.load_der_x509_certificate(der) for der in ssl_object.get_verified_chain()]
+    if (not chain or any(c.public_key_algorithm_oid != _ML_DSA_65 for c in chain)
+            or any(c.signature_algorithm_oid != _ML_DSA_65 for c in chain[:-1])):
+        raise ProtocolError('TLS certificate chain did not meet the post-quantum profile')
+
+
 class Client:
     def __init__(self, ws, key, owner, expected_client, timeout):
         self._ws, self._key, self._owner = ws, key, owner
@@ -141,10 +222,15 @@ class Client:
         uri = urlsplit(url)
         if uri.scheme != 'wss' or not uri.hostname or uri.username or uri.password or uri.fragment:
             raise ValueError('Expected wss:// URL without credentials or fragment')
-        context = ssl.create_default_context(cafile=str(ca_file) if ca_file is not None else None)
-        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context, strict = await asyncio.wait_for(asyncio.to_thread(_wss_context, ca_file), timeout)
         # Do not inherit ambient HTTP/SOCKS proxies or weaken CA/hostname checks.
         ws = await _DirectWss(url, ssl=context, proxy=None, **options)
+        if strict:
+            try:
+                _check_pq_chain(ws)
+            except BaseException:
+                await ws.close()
+                raise
         return await cls._authenticated(ws, key, owner, client_id, timeout)
 
     @classmethod
@@ -316,6 +402,8 @@ class Client:
     async def rotate(self, new_key: Key):
         if not isinstance(new_key, Key):
             raise TypeError('new_key must be Key; save it before starting rotation')
+        if self._key.algorithm == 'ml-dsa-65' and new_key.algorithm != 'ml-dsa-65':
+            raise ValueError('ML-DSA-65 credentials cannot rotate to Ed25519')
         if self._busy:
             raise BusyError('Client is busy')
         self._busy = True

@@ -60,8 +60,8 @@ impl Engine {
             .map(|token| &self.keys[token])
             .map(|key| {
                 Ok(PublicKey {
-                    algorithm: "ed25519".into(),
-                    public_key: crypto::encode(&key.public),
+                    algorithm: key.public.algorithm().name().into(),
+                    public_key: crypto::encode(key.public.as_bytes()),
                     valid_until: protocol::timestamp(key.until)?,
                 })
             })

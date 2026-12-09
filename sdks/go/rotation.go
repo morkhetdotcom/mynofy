@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -51,7 +50,7 @@ func rotationProof(aad, public, challenge []byte) []byte {
 // Rotate requires the caller to persist newKey first. Retain both keys if the commit outcome is unknown.
 // Success closes the old session; explicitly reconnect with newKey and the original ClientID.
 func (c *Client) Rotate(ctx context.Context, newKey *Key) (*pb.RotationComplete, error) {
-	if newKey == nil || len(newKey.private) != ed25519.PrivateKeySize {
+	if !newKey.valid() || c.key.pq != nil && newKey.pq == nil {
 		return nil, errors.New("invalid new key")
 	}
 	if !c.busy.CompareAndSwap(false, true) {
@@ -108,7 +107,10 @@ func (c *Client) Rotate(ctx context.Context, newKey *Key) (*pb.RotationComplete,
 		return nil, err
 	}
 	encrypted := gcm.Seal(nil, nonce, newKey.PublicKey(), aad)
-	proof := ed25519.Sign(newKey.private, rotationProof(aad, newKey.PublicKey(), challenge))
+	proof, err := newKey.sign(rotationProof(aad, newKey.PublicKey(), challenge))
+	if err != nil {
+		return nil, err
+	}
 	frame, err = c.roundtrip(ctx, "rotation_commit", &pb.RotationCommit{RotationId: offer.RotationId, EncryptedPublicKey: proto.String(b64(encrypted)), Signature: proto.String(b64(proof))}, "rotation_complete", true)
 	if err != nil {
 		return nil, err

@@ -68,6 +68,17 @@ its response leaves client-local progress unchanged.
 
 ## WSS
 
+Use `Key.generate(algorithm='ml-dsa-65')` with an ML-DSA-capable
+`cryptography` backend. For strict WSS, supply the ML-DSA-65 CA bundle
+and use Python 3.15 with OpenSSL 3.5 or later. Unix connections use the
+same credentials with the SDK's supported Python versions.
+[Post-quantum security](../../docs/security.md#post-quantum-target-for-v100)
+
+An explicit CA bundle must be a regular file of at most 1 MiB. The SDK
+prepares its TLS context on a worker thread and applies `timeout` to that
+wait separately from WebSocket opening and each request exchange. A worker
+may finish an already-started filesystem operation after the caller returns.
+
 ```python
 client = await Client.connect_wss(
     'wss://localhost:8080', owner='local', key=key,
@@ -132,10 +143,13 @@ securely. After success, the old session is closed; reconnect with new key and u
 `client_id=old_client_id`. Keep both keys and check the new access if the commit is unclear. SDK
 does not write key files.
 
-`Key.generate()` generates Ed25519, `public_key`, `token_id`, `client_id` deliver the
-Registration data. `private_bytes()` exports the Rust-compatible PKCS #8-v2 representation;
-import accepts standard v1 and the verified Rust-v2 form. Python does not guarantee complete
-erasure of all key copies.
+`Key.generate()` generates Ed25519 by default and accepts `algorithm='ml-dsa-65'` with
+an ML-DSA-capable backend. `public_key`, `token_id` and `client_id` return registration data.
+`private_bytes()` exports Ed25519 as PKCS#8 DER v2 with the embedded public key
+(version field `1`). It exports ML-DSA-65 as PKCS#8 DER v1 (version field `0`).
+The Ed25519 importer also accepts v1 and verifies the public key in the supported v2
+structure. ML-DSA-65 import uses the installed `cryptography` backend. Python does not
+guarantee complete erasure of all key copies. [RFC 5958](https://www.rfc-editor.org/rfc/rfc5958.html#section-2)
 
 <a id="grenzen"></a>
 

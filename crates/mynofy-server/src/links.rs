@@ -188,25 +188,25 @@ impl Network {
             .map(|_| super::transport::server_tls(&config).map(TlsAcceptor::from))
             .transpose()?;
         let client = if let Some(up) = &config.upstream {
-            let mut roots = rustls::RootCertStore::empty();
-            for cert in certs(&up.trust.ca_file)? {
-                roots.add(cert)?;
-            }
+            let (roots, provider, strict) =
+                protocol::tls::trust_file(&up.trust.ca_file, config.service.require_post_quantum)?;
             let tls = config
                 .service
                 .tls
                 .as_ref()
                 .ok_or("Peer needs local TLS credentials")?;
+            let chain = certs(&tls.certificate_file)?;
+            if strict {
+                protocol::tls::require_ml_dsa_chain(&chain)?;
+            }
             Some(Arc::new(
-                rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
-                .with_protocol_versions(&[&rustls::version::TLS13])?
-                .with_root_certificates(roots)
-                .with_client_auth_cert(
-                    certs(&tls.certificate_file)?,
-                    rustls::pki_types::PrivateKeyDer::from_pem_file(&tls.private_key_file)?,
-                )?,
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])?
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(
+                        chain,
+                        rustls::pki_types::PrivateKeyDer::from_pem_file(&tls.private_key_file)?,
+                    )?,
             ))
         } else {
             None

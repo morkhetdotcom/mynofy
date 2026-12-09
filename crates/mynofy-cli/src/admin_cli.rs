@@ -260,16 +260,17 @@ fn read_public(path: &Path) -> Result<String, BoxError> {
     let text = std::str::from_utf8(&raw)?.trim();
     if text.starts_with('{') {
         let value = mynofy_protocol::strict_json(text)?;
+        let encoded = value["public_key"]
+            .as_str()
+            .ok_or("Expected public_key in keygen JSON")?;
+        let public = crate::crypto::CredentialPublic::from_base64(encoded)?;
         if value
             .get("algorithm")
-            .is_some_and(|algorithm| algorithm != "ed25519")
+            .is_some_and(|algorithm| algorithm != public.algorithm().name())
         {
-            return Err("Only ed25519 public keys are supported".into());
+            return Err("Public key does not match its declared algorithm".into());
         }
-        Ok(value["public_key"]
-            .as_str()
-            .ok_or("Expected public_key in keygen JSON")?
-            .into())
+        Ok(encoded.into())
     } else {
         Ok(text.into())
     }

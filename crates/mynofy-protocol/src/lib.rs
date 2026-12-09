@@ -4,6 +4,8 @@ mod wire;
 pub use wire::*;
 #[cfg(feature = "crypto")]
 pub mod crypto;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub mod catalog;
@@ -67,7 +69,7 @@ mod sdk_conformance {
         }
         for item in vectors["auth"].as_array().unwrap() {
             let nonce = crypto::decode(item["nonce"].as_str().unwrap()).unwrap();
-            let public = crypto::decode(item["public_key"].as_str().unwrap()).unwrap();
+            let public = crypto::decode::<32>(item["public_key"].as_str().unwrap()).unwrap();
             assert_eq!(
                 crypto::encode(&crypto::auth_bytes(
                     &nonce,
@@ -87,7 +89,7 @@ mod sdk_conformance {
             v["until_ms"].as_u64().unwrap(),
         );
         assert_eq!(crypto::encode(&aad), v["aad_base64"]);
-        let public = crypto::decode(v["public_key"].as_str().unwrap()).unwrap();
+        let public = crypto::decode::<32>(v["public_key"].as_str().unwrap()).unwrap();
         let challenge = crypto::decode(v["challenge"].as_str().unwrap()).unwrap();
         assert_eq!(
             crypto::encode(&crypto::rotation_proof_bytes(&aad, &public, &challenge)),

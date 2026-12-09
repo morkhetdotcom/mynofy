@@ -133,7 +133,7 @@ workflow state after explicit confirmation.
 | --- | --- |
 | Early privilege drop | On Linux, the CLI drops elevated privileges before starting the runtime or opening service files and listeners. Root requires an explicit unprivileged UID/GID. macOS requires an unprivileged start. |
 | Privilege escalation prevention | On Linux, active capability sets are cleared and `no_new_privs` is set before normal execution. Programs launched by the executable adapter inherit these restrictions. |
-| Client authentication | Each client proves possession of its registered Ed25519 private key through a connection-bound challenge. There is no automatic enrollment. |
+| Client authentication | Each client proves possession of its registered Ed25519 or ML-DSA-65 private key through a connection-bound challenge. There is no automatic enrollment. |
 | Topic authorization | The topic owner checks exact-topic ACLs for each operation. Proxy services cannot grant access to another owner's topics. |
 | Producer attribution | The owner stamps each message with the authenticated `producer_id`. Readers can identify the authenticated producer. |
 | Session invalidation | Credential expiry, revocation, rotation, and affected ACL changes invalidate affected sessions. |
@@ -143,7 +143,7 @@ workflow state after explicit confirmation.
 | Security durability | Security changes receive durable journal confirmation by default; `security_storage.sync: false` opts into asynchronous confirmation. |
 | Optional content encryption | Encrypt per-topic snapshots using a shared startup secret. |
 
-Cryptography and TLS use established libraries. Security state is stored separately from message content.
+Version 1.0 supports an enforced [post-quantum profile](docs/security.md#post-quantum-target-for-v100) for client credentials, TLS and mutual service-peer authentication. Security state is stored separately from message content.
 
 [Trust boundaries, persistence, key rotation, and disclosure policy →](docs/security.md)
 

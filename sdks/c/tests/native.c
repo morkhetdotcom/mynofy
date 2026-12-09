@@ -133,9 +133,10 @@ int main(int argc,char **argv) {
     assert(mynofy_connect(NULL,&client,&error)==MYNOFY_INVALID);
     if(strcmp(argv[1],"tls-reject")==0) {
         assert(mynofy_connect(&c,&client,&error)==MYNOFY_TRANSPORT && client==NULL);
-        mynofy_key_free(key);puts("TLS rejected");return 0;
+        mynofy_key_free(key);ok(mynofy_shutdown(&error));puts("TLS rejected");return 0;
     }
     ok(mynofy_connect(&c,&client,&error));
+    assert(mynofy_shutdown(&error)==MYNOFY_BUSY);
     if(strcmp(argv[1],"denied")==0)denied(client);
     else if(strcmp(argv[1],"rotate")==0)rotation(client,&c,argv[6]);
     else {assert(strcmp(argv[1],"roundtrip")==0);roundtrip(client);}
@@ -146,6 +147,8 @@ int main(int argc,char **argv) {
     for(unsigned i=0;i<1000 && io_threads()!=0;i++)nanosleep(&delay,NULL);
     assert(io_threads()==0);
 #endif
+    ok(mynofy_shutdown(&error));
+    ok(mynofy_shutdown(&error));
     mynofy_key_free(NULL);mynofy_client_free(NULL);mynofy_response_free(NULL);
     puts("native C checks passed");return 0;
 }

@@ -91,6 +91,9 @@ typedef struct {
  * No function unwinds a Rust panic through C. Invalid non-NULL pointers or
  * use-after-free cannot be detected and violate the API contract. */
 int32_t mynofy_key_generate(mynofy_key **out, mynofy_error *error);
+/* The algorithm is "ed25519" or "ml-dsa-65". The public-key view is 32 or
+ * 1952 bytes respectively. The legacy generator continues to use Ed25519. */
+int32_t mynofy_key_generate_algorithm(const char *algorithm, mynofy_key **out, mynofy_error *error);
 int32_t mynofy_key_parse(const uint8_t *der, size_t len, mynofy_key **out, mynofy_error *error);
 mynofy_bytes mynofy_key_pkcs8(const mynofy_key *key);
 mynofy_bytes mynofy_key_public(const mynofy_key *key);
@@ -98,6 +101,10 @@ mynofy_str mynofy_key_token_id(const mynofy_key *key);
 mynofy_str mynofy_key_client_id(const mynofy_key *key);
 void mynofy_key_free(mynofy_key *key);
 
+/* A timeout can return while blocking connection I/O finishes in the background.
+ * One SDK runtime shares four slots for CA files, DNS and Unix socket checks.
+ * Returns MYNOFY_BUSY without queuing if all slots are occupied or the previous
+ * runtime is shutting down. */
 int32_t mynofy_connect(const mynofy_config *config, mynofy_client **out, mynofy_error *error);
 int32_t mynofy_client_info(const mynofy_client *client, mynofy_connection_info *out, mynofy_error *error);
 /* Borrowed for the lifetime of client. Empty if the owner predates boot identities. */
@@ -106,6 +113,13 @@ int32_t mynofy_client_boot_id(const mynofy_client *client, mynofy_str *out, myno
  * free requires all calls on that handle to have returned. It also closes it. */
 void mynofy_client_close(const mynofy_client *client);
 void mynofy_client_free(mynofy_client *client);
+
+/* Before unloading the library, stop new SDK calls, wait for current calls and
+ * free all handles, then call this function. It waits for remaining SDK workers
+ * without a deadline. MYNOFY_OK means their threads have been joined.
+ * Returns MYNOFY_BUSY while a client handle still owns the runtime.
+ * An ordinary later connect starts a new runtime. */
+int32_t mynofy_shutdown(mynofy_error *error);
 
 /* One operation per client: concurrent attempts return BUSY without queuing.
  * Transport/protocol failure, timeout or cancellation closes the connection.

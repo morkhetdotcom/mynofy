@@ -64,8 +64,8 @@ by the CLI.
 | `mynofy_get_message` | `MESSAGE_ID` |
 | `mynofy_get_permissions` | `TOPIC` |
 | `mynofy_get_catalog` | `[NAME] [VERSION]`, Standard `mynofy 1` |
-| `mynofy_keygen` | `NEW_KEY_FILE` |
-| `mynofy_rotate` | `NEW_KEY_FILE`, must not yet exist |
+| `mynofy_keygen` | `NEW_KEY_FILE [ed25519\|ml-dsa-65]` |
+| `mynofy_rotate` | `NEW_KEY_FILE [ed25519\|ml-dsa-65]`, requires a new file |
 | `mynofy_session` | JSONL -Commands over stdin |
 
 Empty optional Filter/Cursor as `''`, Limits 1..100, Standard 20.Paging your own messages keep
@@ -142,7 +142,8 @@ a known restart, intentionally read again without a cursor; no automatic restart
 Registration. `mynofy_rotate NEW.pk8` uses the controlled client change: the CLI creates and
 stores the new key **before** the commit, refuses to overwrite existing files and keeps it even
 if the output is unclear. After success, change `MYNOFY_KEY` and obtain the original client ID
-via `MYNOFY_CLIENT_ID`.
+via `MYNOFY_CLIENT_ID`. Append `ml-dsa-65` to either command to choose a
+post-quantum credential. [Post-quantum security](../../docs/security.md#post-quantum-target-for-v100)
 
 ## Tests
 

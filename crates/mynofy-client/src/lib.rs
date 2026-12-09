@@ -3,13 +3,19 @@
 use futures_util::{SinkExt, StreamExt};
 pub use mynofy_protocol::{self as protocol, BoxError, crypto};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    net::{IpAddr, ToSocketAddrs},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
+    sync::Semaphore,
     time::timeout,
 };
-use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::{
     TlsConnector,
     rustls::{self, pki_types::ServerName},
@@ -18,29 +24,73 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
-fn certs(
-    path: &Path,
-) -> std::result::Result<Vec<rustls::pki_types::CertificateDer<'static>>, BoxError> {
-    let certs = rustls::pki_types::CertificateDer::pem_file_iter(path)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if certs.is_empty() {
-        return Err("No PEM certificates found".into());
-    }
-    Ok(certs)
+
+tokio::task_local! {
+    static BLOCKING_IO_LIMIT: &'static Semaphore;
 }
-pub fn client_tls(ca: &Path) -> std::result::Result<Arc<rustls::ClientConfig>, BoxError> {
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in certs(ca)? {
-        roots.add(cert)?;
+
+/// A connection could not start a blocking I/O job within its configured budget.
+#[derive(Debug)]
+pub struct BlockingIoBusy;
+
+impl std::fmt::Display for BlockingIoBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("connection I/O capacity exhausted")
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+}
+
+impl std::error::Error for BlockingIoBusy {}
+
+/// Apply a shared admission limit to blocking I/O performed by this connection.
+/// A started job retains its permit even if the connection times out.
+pub async fn with_blocking_io_limit<T>(
+    limit: &'static Semaphore,
+    work: impl Future<Output = T>,
+) -> T {
+    BLOCKING_IO_LIMIT.scope(limit, work).await
+}
+
+async fn run_blocking_io<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, BoxError> {
+    let permit = BLOCKING_IO_LIMIT
+        .try_with(|limit| (*limit).try_acquire())
+        .ok()
+        .transpose()
+        .map_err(|_| BlockingIoBusy)?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await?)
+}
+
+pub fn client_tls(ca: &Path) -> std::result::Result<Arc<rustls::ClientConfig>, BoxError> {
+    let (roots, provider, _) = protocol::tls::trust_file(ca, false)?;
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
+async fn load_client_tls(ca: &Path) -> Result<Arc<rustls::ClientConfig>, BoxError> {
+    let path = ca.to_owned();
+    timeout(
+        Duration::from_secs(10),
+        run_blocking_io(move || client_tls(&path)),
+    )
+    .await??
+}
+
+async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, BoxError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(TcpStream::connect((ip, port)).await?);
+    }
+    let host = host.to_owned();
+    let addresses = run_blocking_io(move || (host.as_str(), port).to_socket_addrs()).await??;
+    Ok(TcpStream::connect(addresses.as_slice()).await?)
+}
+
 fn ws_config(max: usize) -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(8192.min(max))
@@ -78,12 +128,13 @@ async fn open_wss(url: &str, ca: &Path) -> Result<ClientSocket, BoxError> {
     let host = uri.host().ok_or("Missing WSS host")?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let port = uri.port_u16().unwrap_or(443);
-    let stream = timeout(Duration::from_secs(10), TcpStream::connect((host, port))).await??;
+    let tls_config = load_client_tls(ca).await?;
+    let stream = timeout(Duration::from_secs(10), connect_tcp(host, port)).await??;
     stream.set_nodelay(true)?;
     let name = ServerName::try_from(host.to_owned())?;
     let tls = timeout(
         Duration::from_secs(10),
-        TlsConnector::from(client_tls(ca)?).connect(name, stream),
+        TlsConnector::from(tls_config).connect(name, stream),
     )
     .await??;
     let (ws, _) = timeout(
@@ -99,11 +150,13 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     owner: &str,
     expected_client: Option<&str>,
 ) -> std::result::Result<(WebSocketStream<S>, protocol::pb::AuthWelcome), BoxError> {
-    let public = crypto::public_key(pkcs8)?;
+    let key = crypto::CredentialKey::from_pkcs8(pkcs8)?;
+    let public = key.public()?;
     let client = expected_client
         .map(str::to_owned)
-        .unwrap_or_else(|| crypto::initial_client_id(&public));
-    let hello = json!({"version":1,"type":"auth_hello","id":"auth-hello","token_id":crypto::token_id(&public)});
+        .unwrap_or_else(|| public.initial_client_id());
+    let hello =
+        json!({"version":1,"type":"auth_hello","id":"auth-hello","token_id":public.token_id()});
     let challenge = exchange(&mut ws, &hello).await?;
     if challenge["type"] != "auth_challenge"
         || challenge["request_id"] != "auth-hello"
@@ -112,7 +165,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         return Err("Owner authentication challenge mismatch".into());
     }
     let nonce = crypto::decode(challenge["nonce"].as_str().ok_or("Missing challenge")?)?;
-    let signature = crypto::sign(pkcs8, &crypto::auth_bytes(&nonce, &public, owner))?;
+    let signature = key.sign(&crypto::auth_bytes(&nonce, public.as_bytes(), owner))?;
     let welcome=exchange(&mut ws,&json!({"version":1,"type":"auth_proof","id":"auth-proof","auth_id":"auth-hello","signature":signature})).await?;
     if welcome["type"] != "auth_welcome"
         || welcome["request_id"] != "auth-proof"
@@ -409,8 +462,8 @@ pub async fn rotate_client<S: AsyncRead + AsyncWrite + Unpin>(
                 .as_str()
                 .ok_or("Missing key expiry")?,
         )?;
-        let old_public = crypto::public_key(old)?;
-        let aad = crypto::rotation_aad(owner, client, rid, &crypto::token_id(&old_public), until);
+        let old_public = crypto::CredentialKey::from_pkcs8(old)?.public()?;
+        let aad = crypto::rotation_aad(owner, client, rid, &old_public.token_id(), until);
         if ready["aad"] != crypto::encode(&aad) {
             return Err("Rotation binding mismatch".into());
         }
@@ -420,19 +473,17 @@ pub async fn rotate_client<S: AsyncRead + AsyncWrite + Unpin>(
                 .as_str()
                 .ok_or("Missing rotation challenge")?,
         )?;
-        let public = crypto::public_key(new)?;
-        let encrypted = crypto::encrypt_rotation(&secret, nonce, &aad, &public)?;
-        let signature = crypto::sign(
-            new,
-            &crypto::rotation_proof_bytes(&aad, &public, &challenge),
-        )?;
+        let key = crypto::CredentialKey::from_pkcs8(new)?;
+        let public = key.public()?;
+        let encrypted = crypto::encrypt_rotation(&secret, nonce, &aad, public.as_bytes())?;
+        let signature = key.sign(&crypto::rotation_proof_bytes(&aad, public.as_bytes(), &challenge))?;
         phase = RotationPhase::Commit;
         let complete=rotation_exchange(ws,&json!({"version":1,"type":"rotation_commit","id":"rotation-commit","rotation_id":rid,"encrypted_public_key":encrypted,"signature":signature}),phase).await?;
         if complete["type"] != "rotation_complete"
             || complete["request_id"] != "rotation-commit"
             || complete["rotation_id"] != rid
             || complete["client_id"] != client
-            || complete["token_id"] != crypto::token_id(&public)
+            || complete["token_id"] != public.token_id()
             || complete["valid_until"] != ready["new_valid_until"]
         {
             return Err(

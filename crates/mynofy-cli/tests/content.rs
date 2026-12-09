@@ -687,6 +687,27 @@ async fn cli_restart_progress_and_offline_storage_workflow_preserve_security() {
         "--backup-secret".into(),
         "stdin".into(),
     ]);
+    let target = f.dir.join("content");
+    std::fs::rename(&target, f.dir.join("previous-content")).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&target)
+        .unwrap();
+    let uninitialized = cli_input(args.clone(), format!("{new}{old}").as_bytes()).await;
+    assert!(!uninitialized.status.success());
+    assert!(String::from_utf8_lossy(&uninitialized.stderr).contains("content-init"));
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    successful(
+        &cli_input(
+            vec![
+                "content-init".into(),
+                "--config".into(),
+                f.config.display().to_string(),
+            ],
+            b"",
+        )
+        .await,
+    );
     successful(&cli_input(args, format!("{new}{old}").as_bytes()).await);
     std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -698,6 +719,26 @@ async fn cli_restart_progress_and_offline_storage_workflow_preserve_security() {
         std::fs::read(f.dir.join("security/journal")).unwrap(),
         journal
     );
+    let mut owner = spawn(&f, Some(new.as_bytes())).await;
+    ready(&f, &mut owner).await;
+    let mut client =
+        mynofy_client::connect_unix_client(&f.dir.join("data.sock"), &f.key, "local", None)
+            .await
+            .unwrap();
+    let page = mynofy_client::exchange(
+        &mut client,
+        &json!({"version":1,"type":"poll","id":"restored","topic":"local/events"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["items"][0]["message"]["id"], published["message_id"]);
+    assert_eq!(page["items"][0]["message"]["producer_id"], f.id);
+    assert_eq!(
+        page["items"][0]["message"]["payload"],
+        "retained before activation"
+    );
+    drop(client);
+    kill(&f, &mut owner).await;
     let mut args = storage_args("topic-ram");
     args.extend(["--topic".into(), "local/events".into()]);
     successful(&cli_input(args, new.as_bytes()).await);
@@ -719,7 +760,7 @@ async fn cli_restart_progress_and_offline_storage_workflow_preserve_security() {
         mynofy_client::connect_unix_client_info(&f.dir.join("data.sock"), &f.key, "local", None)
             .await
             .unwrap();
-    assert_eq!(welcome.restart_counter, Some(3));
+    assert_eq!(welcome.restart_counter, Some(4));
     assert_eq!(
         mynofy_client::exchange(
             &mut client,
@@ -888,6 +929,7 @@ int fsync(int fd) {
         .mode(0o700)
         .create(&outputs)
         .unwrap();
+    let sync_parent = outputs.canonicalize().unwrap(); // Match the path reported by /proc/self/fd.
     let mut owner = spawn(&f, None).await;
     ready(&f, &mut owner).await;
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_mynofy"))
@@ -896,7 +938,7 @@ int fsync(int fd) {
         .arg("--out")
         .arg(outputs.join("export.json"))
         .env("LD_PRELOAD", &library)
-        .env("MYNOFY_TEST_SYNC_PARENT", &outputs)
+        .env("MYNOFY_TEST_SYNC_PARENT", &sync_parent)
         .output()
         .await
         .unwrap();
@@ -916,7 +958,7 @@ int fsync(int fd) {
         .arg("--out")
         .arg(outputs.join("failed-backup"))
         .env("LD_PRELOAD", &library)
-        .env("MYNOFY_TEST_SYNC_PARENT", &outputs)
+        .env("MYNOFY_TEST_SYNC_PARENT", &sync_parent)
         .output()
         .await
         .unwrap();
